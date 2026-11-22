@@ -61,7 +61,10 @@ async def render(target: Message | CallbackQuery, text: str, markup: InlineKeybo
         except TelegramBadRequest as exc:
             if "not modified" not in exc.message:
                 await target.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
-        await target.answer()
+        try:
+            await target.answer()
+        except TelegramBadRequest:
+            pass  # на кнопку уже ответили раньше (например, «Перезапускаю») или она устарела
     else:
         await target.answer(text, reply_markup=markup, disable_web_page_preview=True)
 

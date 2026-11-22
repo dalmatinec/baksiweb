@@ -19,7 +19,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.exceptions import TelegramUnauthorizedError
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramUnauthorizedError
 from aiogram.types import BotCommand, ErrorEvent, MenuButtonWebApp, WebAppInfo
 
 from .app import App
@@ -105,7 +105,15 @@ async def run(cfg: Config) -> None:
 
     @dp.errors()
     async def on_error(event: ErrorEvent) -> bool:
-        log.exception("Ошибка хаб-бота", exc_info=event.exception)
+        exc = event.exception
+        if isinstance(exc, TelegramBadRequest) and ("query is too old" in exc.message
+                                                    or "query ID is invalid" in exc.message):
+            log.info("Кнопка нажата слишком давно, ответ на неё уже не нужен")
+            return True
+        if isinstance(exc, TelegramNetworkError):
+            log.warning("Хаб-бот: нет связи с Telegram (%s)", exc)
+            return True
+        log.exception("Ошибка хаб-бота", exc_info=exc)
         return True
 
     await app.bot.set_my_commands([BotCommand(command="start", description="Главное меню")])

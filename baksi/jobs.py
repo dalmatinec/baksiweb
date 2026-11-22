@@ -158,6 +158,54 @@ async def health_loop(app: App) -> None:
             log.exception("Ошибка проверки здоровья")
 
 
+LAG_WARN = 2.0       # платформа «замерла» дольше этого — пишем в лог
+TG_PROBE_EVERY = 20  # как часто проверять связь с Telegram, с
+TG_OUTAGE_NOTIFY = 60  # о перебое дольше минуты сообщаем владельцу
+
+
+async def lag_loop(app: App) -> None:
+    """Сторож: если главный цикл платформы чем-то занят и не отвечает, это будет видно в логе."""
+    while True:
+        start = time.monotonic()
+        await asyncio.sleep(1)
+        lag = time.monotonic() - start - 1
+        if lag > LAG_WARN:
+            log.warning("Платформа не отвечала %.1f с (что-то заняло главный цикл)", lag)
+
+
+async def tg_watch_loop(app: App) -> None:
+    """Проверка связи сервера с Telegram. Если связь пропадает, молчат сразу все боты —
+    поэтому перебой пишем в лог и после восстановления сообщаем владельцу, сколько он длился."""
+    down_since: float | None = None
+    last_error = ""
+    while True:
+        await asyncio.sleep(TG_PROBE_EVERY)
+        try:
+            started = time.monotonic()
+            await app.bot.get_me(request_timeout=10)
+            took = time.monotonic() - started
+            if took > 5:
+                log.warning("Telegram отвечает медленно: %.1f с", took)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - любая ошибка = нет связи
+            last_error = f"{type(exc).__name__}: {exc}"[:200]
+            if down_since is None:
+                down_since = time.time()
+                log.warning("Нет связи с Telegram: %s", last_error)
+            continue
+        if down_since is not None:
+            lasted = time.time() - down_since
+            log.warning("Связь с Telegram восстановилась, перебой %.0f с (%s)", lasted, last_error)
+            if lasted >= TG_OUTAGE_NOTIFY:
+                since = time.strftime("%H:%M", time.localtime(down_since))
+                app.notifier.owners(
+                    f"🟠 У сервера пропадала связь с Telegram: с {since}, около {max(1, round(lasted / 60))} мин.\n"
+                    "В это время хаб и все боты клиентов не отвечали. Связь вернулась, боты работают дальше сами.\n"
+                    "Если повторяется часто, это сеть хостинга: помогает прокси (PROXY_URL в .env) или другой сервер.")
+            down_since = None
+
+
 async def accounts_loop(app: App) -> None:
     """Переносы аккаунтов, у которых прошли 24 часа ожидания."""
     while True:
@@ -175,4 +223,4 @@ from .resilience import failover_loop, idle_loop  # noqa: E402
 def start_jobs(app: App) -> list[asyncio.Task]:
     return [asyncio.create_task(coro(app), name=coro.__name__)
             for coro in (payments_loop, billing_loop, cleanup_loop, backup_loop, health_loop, accounts_loop,
-                         failover_loop, idle_loop)]
+                         failover_loop, idle_loop, lag_loop, tg_watch_loop)]

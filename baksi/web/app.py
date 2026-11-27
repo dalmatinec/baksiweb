@@ -203,11 +203,22 @@ def create_web(app: App) -> FastAPI:
         return resp
 
     @web.post("/api/auth/logout-all")
-    async def logout_all(user=Depends(current_user)):
-        await app.db.run("DELETE FROM sessions WHERE user_id = ?", user["id"])
-        resp = JSONResponse({"ok": True})
-        resp.delete_cookie(SESSION_COOKIE, path="/")
-        return resp
+    async def logout_all(request: Request, user=Depends(current_user)):
+        """Завершить все сеансы, кроме текущего: выкинуть всех, кому давали логин и пароль."""
+        token = session_token(request)
+        keep = app.vault.hash(token) if token else ""
+        ended = await app.db.value("SELECT COUNT(*) FROM sessions WHERE user_id = ? AND token_hash != ?",
+                                   user["id"], keep, default=0)
+        await app.db.run("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", user["id"], keep)
+        await app.db.audit(user["id"], "account.logout_all", str(ended))
+        return {"ok": True, "ended": int(ended or 0)}
+
+    @web.get("/api/auth/sessions")
+    async def sessions_count(request: Request, user=Depends(current_user)):
+        token = session_token(request)
+        n = await app.db.value("SELECT COUNT(*) FROM sessions WHERE user_id = ? AND token_hash != ? AND expires_at > ?",
+                               user["id"], app.vault.hash(token) if token else "", now(), default=0)
+        return {"others": int(n or 0)}
 
     # --- публичное ------------------------------------------------------------
     @web.get("/api/config")
@@ -278,8 +289,10 @@ def create_web(app: App) -> FastAPI:
         if str(body.get("password", "")) != str(body.get("password2", "")):
             raise HTTPException(400, "Пароли не совпадают")
         try:
+            token = session_token(request)
             login = await app.accounts.set_password(user["id"], str(body.get("login") or "") or None,
-                                                    str(body.get("password", "")))
+                                                    str(body.get("password", "")),
+                                                    keep_session=app.vault.hash(token) if token else "")
         except AccountError as exc:
             raise bad(exc)
         return {"ok": True, "login": login}

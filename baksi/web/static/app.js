@@ -53,7 +53,12 @@ async function api(method, path, body, raw) {
   let data = {};
   try { data = await res.json(); } catch (e) { /* пусто */ }
   if (!res.ok) {
-    if (res.status === 401 && !path.startsWith("/api/auth")) { S.me = null; renderLogin(); }
+    if (res.status === 401 && !path.startsWith("/api/auth") && !S.quiet) {
+      S.me = null;
+      if (TG && S.alt) { altSet(null); S.alt = false; toast("Сеанс в другом аккаунте завершён", true); ownAccount(); }
+      else if (TG && !S.switching) ownAccount();
+      else renderLogin();
+    }
     throw new ApiError(data.error || "Ошибка запроса", res.status, data);
   }
   return data;
@@ -251,7 +256,8 @@ function shell(content) {
       userAvatar(S.me.first_name || S.me.username, "me-ava"),
       h("b", {}, S.me.first_name || (S.me.username ? "@" + S.me.username : "Аккаунт")),
       h("span", {}, "ID " + S.me.id),
-      TG ? null : h("button", { class: "btn small ghost", onclick: logout }, "Выйти")));
+      TG ? (S.alt ? h("button", { class: "btn small ghost", onclick: ownAccount }, "Мой аккаунт") : null)
+        : h("button", { class: "btn small ghost", onclick: logout }, "Выйти")));
   const tabs = h("nav", { class: "tabbar", "aria-label": "Разделы" },
     [...items.filter(([href]) => href !== "#/referrals"), ...(admin.length ? [["#/admin", "Админка", "chart"]] : [])].map(([href, label, ic]) =>
       h("a", { href, class: isActive(href) || (href === "#/admin" && location.hash.startsWith("#/admin")) ? "on" : null }, icon(ic), label)));
@@ -259,8 +265,11 @@ function shell(content) {
     ? h("nav", { class: "admin-subnav", "aria-label": "Разделы админки" }, admin.map(([href, label]) => h("a", { href, class: isActive(href) ? "btn small primary" : "btn small" }, label)))
     : null;
   const notice = S.cfg.notice ? h("div", { class: "alert warn", role: "status" }, S.cfg.notice) : null;
+  const altBar = TG && S.alt ? h("div", { class: "alt-bar", role: "status" },
+    h("span", {}, "Вы в аккаунте ", h("b", {}, S.me.first_name || (S.me.username ? "@" + S.me.username : "ID " + S.me.id))),
+    h("button", { type: "button", class: "btn small", onclick: ownAccount }, "Мой аккаунт")) : null;
   const mtop = h("header", { class: "mtop" }, brand("mtop-brand"), accountMenu());
-  $root().replaceChildren(h("div", { class: "shell" }, side, h("main", { class: "main" }, h("div", { class: "wrap" }, mtop, subnav, notice, content)), tabs));
+  $root().replaceChildren(h("div", { class: "shell" }, side, h("main", { class: "main" }, h("div", { class: "wrap" }, mtop, altBar, subnav, notice, content)), tabs));
   window.scrollTo(0, 0);
 }
 
@@ -285,6 +294,8 @@ function accountMenu() {
     h("div", { class: "acc-who" }, h("b", {}, name), h("span", {}, "ID " + S.me.id)),
     h("a", { href: "#/security", role: "menuitem" }, icon("shield"), "Безопасность"),
     h("a", { href: "#/referrals", role: "menuitem" }, icon("gift"), "Рефералы"),
+    TG ? h("button", { type: "button", role: "menuitem", onclick: switchAccount }, icon("users"), "Войти в другой аккаунт") : null,
+    TG && S.alt ? h("button", { type: "button", role: "menuitem", class: "acc-out", onclick: ownAccount }, "Вернуться в свой") : null,
     TG ? null : h("button", { type: "button", role: "menuitem", class: "acc-out", onclick: logout }, "Выйти"));
   const btn = h("button", { type: "button", class: "acc-btn", "aria-haspopup": "menu", "aria-expanded": "false",
     "aria-label": "Аккаунт: безопасность, рефералы, выход", onclick: (e) => {
@@ -298,6 +309,44 @@ function accountMenu() {
 
 const head = (title, ...right) => h("div", { class: "page-head" }, h("h1", {}, title), right.length ? h("div", { class: "actions" }, right) : null);
 const back = (href, text) => h("a", { class: "back", href }, icon("back"), text);
+
+// ---------- другой аккаунт внутри Telegram ----------
+// В мини-приложении человек входит сам собой автоматически. Чтобы управлять чужим аккаунтом
+// (по выданному логину и паролю), сеанс этого аккаунта храним отдельно и открываем его вместо своего.
+const ALT_KEY = "bc_alt";
+function altGet() { try { return JSON.parse(localStorage.getItem(ALT_KEY) || "null"); } catch (e) { return null; } }
+function altSet(v) { try { v ? localStorage.setItem(ALT_KEY, JSON.stringify(v)) : localStorage.removeItem(ALT_KEY); } catch (e) { /* хранилище недоступно */ } }
+const ownTgId = () => (TG && TG.initDataUnsafe && TG.initDataUnsafe.user && TG.initDataUnsafe.user.id) || null;
+
+async function tgSignIn() {
+  const r = await api("POST", "/api/auth/webapp", { init_data: TG.initData });
+  S.token = r.token; sessionStorage.setItem("bc_token", r.token);
+}
+
+function switchAccount() {
+  S.switching = true;
+  renderLogin();
+}
+
+async function ownAccount() {
+  const was = S.alt && S.token;
+  altSet(null); S.alt = false; S.switching = false;
+  if (was) { try { S.quiet = true; await api("POST", "/api/auth/logout"); } catch (e) { /* уже не действует */ } finally { S.quiet = false; } }
+  try { await tgSignIn(); await loadMe(); location.hash = "#/"; route(); }
+  catch (e) { toast(e.message, true); renderLogin(); }
+}
+
+async function afterLogin(token) {
+  S.token = token; sessionStorage.setItem("bc_token", token);
+  await loadMe();
+  if (TG) {
+    S.alt = S.me.id !== ownTgId();
+    altSet(S.alt ? { token, id: S.me.id } : null);
+  }
+  S.switching = false;
+  location.hash = "#/"; route();
+  if (S.alt) toast("Вы вошли в другой аккаунт");
+}
 
 async function logout() {
   await act(null, () => api("POST", "/api/auth/logout"));
@@ -343,8 +392,7 @@ function renderLogin(expired) {
       try {
         if (mode === "login") {
           const r = await api("POST", "/api/auth/login", { login: login.value.trim(), password: pass.input.value });
-          S.token = r.token; sessionStorage.setItem("bc_token", r.token);
-          location.hash = "#/"; await loadMe(); route();
+          await afterLogin(r.token);
         } else {
           const r = await api("POST", "/api/auth/signup", { login: login.value.trim(), password: pass.input.value, password2: pass2.input.value });
           confirmStep(r);
@@ -359,6 +407,16 @@ function renderLogin(expired) {
       h("p", {}, "Пароль: откройте бота", hub ? h("a", { href: `https://t.me/${hub}`, target: "_blank", rel: "noopener" }, ` @${hub}`) : "",
         " → «🔐 Безопасность» → «Пароль для сайта» и задайте новый."),
       h("p", {}, "Потеряли Telegram: с нового аккаунта отправьте боту /recover и введите ключ восстановления, или сделайте это с запасного Telegram. Аккаунт перейдёт через 24 часа."));
+    if (TG && S.switching) {
+      box.replaceChildren(
+        brand("auth-brand"),
+        h("h2", { class: "auth-title" }, "Вход в другой аккаунт"),
+        h("p", { class: "auth-lead" }, "Введите логин и пароль, которые вам дал владелец. Свой аккаунт останется, вернуться можно в любой момент."),
+        form,
+        h("button", { class: "btn ghost wide", type: "button", onclick: ownAccount }, "Вернуться в свой аккаунт"));
+      setTimeout(() => login.focus(), 50);
+      return;
+    }
     box.replaceChildren(...[
       brand("auth-brand"),
       expired ? h("div", { class: "alert warn" }, "Ссылка для входа устарела или уже использована. Войдите снова.") : null,
@@ -418,7 +476,7 @@ function renderLogin(expired) {
 
 // ---------- безопасность ----------
 async function pageSecurity() {
-  const sec = await api("GET", "/api/security");
+  const [sec, sess] = await Promise.all([api("GET", "/api/security"), api("GET", "/api/auth/sessions").catch(() => ({ others: 0 }))]);
   S.security = sec;
   const hub = S.cfg.hub;
   const item = (ok, title, desc, ...actions) => h("div", { class: "sec-item" + (ok ? " ok" : "") },
@@ -482,9 +540,20 @@ async function pageSecurity() {
       item(!!sec.reserve_id, "Запасной Telegram", sec.reserve_id ? `Указан: ${sec.reserve_name || sec.reserve_id}. С него можно перенести аккаунт, если основной пропадёт.` : "Второй ваш аккаунт или человека, которому доверяете. Необязательно, но надёжнее всего.",
         h("button", { class: sec.reserve_id ? "btn small" : "btn primary small", onclick: reserve }, sec.reserve_id ? "Сменить" : "Указать"),
         sec.reserve_id ? h("button", { class: "btn small ghost", onclick: async (e) => { if (await act(e.currentTarget, () => api("POST", "/api/security/reserve/remove"), "Убран")) route(); } }, "Убрать") : null),
-      item(!!sec.login, "Вход на сайт по паролю", sec.login ? `Логин: ${sec.login}. Заходите на сайт даже без Telegram.` : "Логин и пароль, чтобы заходить на сайт без Telegram.")),
+      item(!!sec.login, "Вход на сайт по паролю", sec.login ? `Логин: ${sec.login}. Заходите на сайт даже без Telegram.` : "Логин и пароль, чтобы заходить на сайт без Telegram."),
+      h("div", { class: "sec-item" + (sess.others ? "" : " ok") },
+        h("span", { class: "sec-dot", "aria-hidden": "true" }, sess.others ? "" : "✓"),
+        h("div", { class: "grow" }, h("b", {}, "Кто ещё вошёл"),
+          h("p", {}, sess.others ? `Открыто ещё сеансов: ${sess.others} (другие устройства или люди, которым вы дали логин и пароль).`
+            : "Кроме этого устройства, в аккаунт никто не вошёл."),
+          sess.others ? h("div", { class: "actions" }, h("button", { class: "btn small", onclick: async (e) => {
+            if (!confirm("Выйти на всех других устройствах? Кто входил по вашему паролю, потеряет доступ, пока не войдёт снова.")) return;
+            const r = await act(e.currentTarget, () => api("POST", "/api/auth/logout-all"));
+            if (r) { toast(`Завершено сеансов: ${r.ended}`); route(); }
+          } }, "Завершить все")) : null))),
     h("div", { class: "grid2" },
-      h("div", { class: "panel" }, h("h2", {}, sec.login ? "Сменить пароль" : "Включить вход по паролю"), pwForm),
+      h("div", { class: "panel" }, h("h2", {}, sec.login ? "Сменить пароль" : "Включить вход по паролю"),
+        sec.login ? h("p", { class: "muted" }, "После смены все, кто входил по старому паролю, сразу выйдут.") : null, pwForm),
       h("div", { class: "panel sec-side" }, h("h2", {}, "Перенести на другой Telegram"),
         h("p", { class: "muted" }, "Если меняете аккаунт заранее: получите ссылку и откройте её с нового Telegram. Боты, баланс и права в /admin перейдут через 24 часа."),
         h("button", { class: "btn", onclick: move }, "Получить ссылку"),
@@ -1321,10 +1390,16 @@ async function boot() {
   if (TG) {
     TG.ready(); TG.expand();
     try { TG.setHeaderColor("#000000"); TG.setBackgroundColor("#000000"); } catch (e) { /* старые клиенты */ }
-    try {
-      const r = await api("POST", "/api/auth/webapp", { init_data: TG.initData });
-      S.token = r.token; sessionStorage.setItem("bc_token", r.token);
-    } catch (e) { toast(e.message, true); }
+    const alt = altGet();
+    if (alt && alt.token) {
+      S.token = alt.token; S.quiet = true;
+      try { await loadMe(); S.alt = S.me.id !== ownTgId(); } catch (e) { altSet(null); S.token = null; S.me = null; }
+      finally { S.quiet = false; }
+      if (!S.alt) altSet(null);
+    }
+    if (!S.alt) {
+      try { await tgSignIn(); } catch (e) { toast(e.message, true); }
+    }
   }
   window.addEventListener("hashchange", route);
   try { await loadMe(); } catch (e) { if (e.status === 401 || location.hash === "#/expired") { renderLogin(location.hash === "#/expired"); return; } }

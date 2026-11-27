@@ -227,8 +227,9 @@ class Accounts:
         await self.db.run("UPDATE credentials SET fails = 0, locked_until = 0 WHERE user_id = ?", row["user_id"])
         return row["user_id"]
 
-    async def set_password(self, user_id: int, login: str | None, password: str) -> str:
-        """Задать или сменить логин и пароль (человек уже вошёл через Telegram или сайт)."""
+    async def set_password(self, user_id: int, login: str | None, password: str, keep_session: str = "") -> str:
+        """Задать или сменить логин и пароль (человек уже вошёл через Telegram или сайт).
+        Смена пароля завершает остальные сеансы на сайте: кто входил по старому паролю, выйдет."""
         current = await self.credentials(user_id)
         login = await self.check_login_free(login or (current["login"] if current else ""), user_id)
         check_password_strength(password)
@@ -239,8 +240,12 @@ class Accounts:
             await self.db.run("INSERT INTO credentials(user_id, login, pass_hash, created_at, updated_at) "
                               "VALUES (?, ?, ?, ?, ?)", user_id, login, hash_password(password), now(), now())
         await self.db.audit(user_id, "account.password", login)
+        if current:
+            await self.db.run("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", user_id, keep_session)
         self.app.notifier.send(user_id, f"🔐 Пароль для входа на сайт {'изменён' if current else 'задан'}. "
-                                        f"Логин: <b>{login}</b>. Если это были не вы, срочно смените пароль.")
+                                        f"Логин: <b>{login}</b>."
+                                        + (" Все, кто входил по старому паролю, вышли из кабинета." if current else "")
+                                        + " Если это были не вы, срочно смените пароль.")
         return login
 
     # --- ключ восстановления и запасной Telegram ----------------------------------------

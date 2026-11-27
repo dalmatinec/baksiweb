@@ -126,6 +126,33 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(client2.get("/api/me").json()["user"]["id"], NEW)
 
+    async def test_shared_password_sessions_can_be_ended(self):
+        """Владелец дал логин и пароль другому человеку, потом забрал доступ: «Завершить все» и смена пароля."""
+        from baksi.web.app import create_web
+        await self.make_account_with_bot()
+        await self.acc.set_password(OLD, "owner1", "goodpass1")
+        hdr = {"x-baksi": "1"}
+        owner = TestClient(create_web(self.app), base_url="https://testserver")
+        guest = TestClient(create_web(self.app), base_url="https://testserver")
+        for c in (owner, guest):
+            self.assertEqual(c.post("/api/auth/login", json={"login": "owner1", "password": "goodpass1"},
+                                    headers=hdr).status_code, 200)
+        self.assertEqual(guest.get("/api/me").json()["user"]["id"], OLD)
+        self.assertEqual(owner.get("/api/auth/sessions").json()["others"], 1)
+        r = owner.post("/api/auth/logout-all", headers=hdr)
+        self.assertEqual(r.json()["ended"], 1)
+        self.assertEqual(guest.get("/api/me").status_code, 401, "гость вышел")
+        self.assertEqual(owner.get("/api/me").status_code, 200, "владелец остался")
+        # гость входит снова, владелец меняет пароль: гость вылетает, старый пароль не подходит
+        guest.post("/api/auth/login", json={"login": "owner1", "password": "goodpass1"}, headers=hdr)
+        r = owner.post("/api/security/password", json={"login": "owner1", "password": "newpass22", "password2": "newpass22"},
+                       headers=hdr)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(guest.get("/api/me").status_code, 401)
+        self.assertEqual(owner.get("/api/me").status_code, 200)
+        self.assertEqual(guest.post("/api/auth/login", json={"login": "owner1", "password": "goodpass1"},
+                                    headers=hdr).status_code, 401)
+
     async def test_recovery_key_transfer_after_24h(self):
         iid = await self.make_account_with_bot()
         await self.acc.set_password(OLD, "oldlogin", "goodpass1")

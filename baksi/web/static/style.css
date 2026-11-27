@@ -586,3 +586,9 @@ table.t tr:last-child td { border-bottom: 0; }
 .pay-status { display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--ink-2); font-size: 14px; }
 .pay-status.ok { color: var(--ok); font-weight: 600; }
 .pay-status .spinner, .auth-wait .spinner { margin: 0; width: 16px; height: 16px; border-width: 2px; flex: none; }
+
+/* вход в чужой аккаунт внутри Telegram */
+.alt-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 14px; padding: 10px 12px 10px 14px;
+  border-radius: var(--r-md); background: rgba(185, 204, 143, .12); border: 1px solid rgba(185, 204, 143, .35); color: var(--ink); font-size: 14px; }
+.alt-bar b { font-weight: 650; }
+.alt-bar .btn { flex: none; }

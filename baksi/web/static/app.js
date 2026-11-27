@@ -476,7 +476,7 @@ function renderLogin(expired) {
 
 // ---------- безопасность ----------
 async function pageSecurity() {
-  const [sec, sess] = await Promise.all([api("GET", "/api/security"), api("GET", "/api/auth/sessions").catch(() => ({ others: 0 }))]);
+  const [sec, sess] = await Promise.all([api("GET", "/api/security"), api("GET", "/api/auth/sessions").catch(() => ({ others: 0, items: [] }))]);
   S.security = sec;
   const hub = S.cfg.hub;
   const item = (ok, title, desc, ...actions) => h("div", { class: "sec-item" + (ok ? " ok" : "") },
@@ -541,16 +541,7 @@ async function pageSecurity() {
         h("button", { class: sec.reserve_id ? "btn small" : "btn primary small", onclick: reserve }, sec.reserve_id ? "Сменить" : "Указать"),
         sec.reserve_id ? h("button", { class: "btn small ghost", onclick: async (e) => { if (await act(e.currentTarget, () => api("POST", "/api/security/reserve/remove"), "Убран")) route(); } }, "Убрать") : null),
       item(!!sec.login, "Вход на сайт по паролю", sec.login ? `Логин: ${sec.login}. Заходите на сайт даже без Telegram.` : "Логин и пароль, чтобы заходить на сайт без Telegram."),
-      h("div", { class: "sec-item" + (sess.others ? "" : " ok") },
-        h("span", { class: "sec-dot", "aria-hidden": "true" }, sess.others ? "" : "✓"),
-        h("div", { class: "grow" }, h("b", {}, "Кто ещё вошёл"),
-          h("p", {}, sess.others ? `Открыто ещё сеансов: ${sess.others} (другие устройства или люди, которым вы дали логин и пароль).`
-            : "Кроме этого устройства, в аккаунт никто не вошёл."),
-          sess.others ? h("div", { class: "actions" }, h("button", { class: "btn small", onclick: async (e) => {
-            if (!confirm("Выйти на всех других устройствах? Кто входил по вашему паролю, потеряет доступ, пока не войдёт снова.")) return;
-            const r = await act(e.currentTarget, () => api("POST", "/api/auth/logout-all"));
-            if (r) { toast(`Завершено сеансов: ${r.ended}`); route(); }
-          } }, "Завершить все")) : null))),
+      sessionsItem(sess)),
     h("div", { class: "grid2" },
       h("div", { class: "panel" }, h("h2", {}, sec.login ? "Сменить пароль" : "Включить вход по паролю"),
         sec.login ? h("p", { class: "muted" }, "После смены все, кто входил по старому паролю, сразу выйдут.") : null, pwForm),
@@ -561,6 +552,30 @@ async function pageSecurity() {
         h("p", { class: "muted" }, "С нового аккаунта откройте ", hub ? h("a", { href: `https://t.me/${hub}`, target: "_blank", rel: "noopener" }, "@" + hub) : "бота",
           " и отправьте /recover. Подойдёт ключ восстановления или запасной Telegram. Если не осталось ни того, ни другого, напишите в поддержку."))),
   ]);
+}
+
+const SESSION_KIND = { tg: "Кабинет в Telegram", pw: "По логину и паролю", link: "Ссылка из бота", widget: "Вход через Telegram на сайте", "": "Вход до обновления" };
+
+function sessionsItem(sess) {
+  const items = sess.items || [];
+  const end = async (e, id) => {
+    if (await act(e.currentTarget, () => api("POST", `/api/auth/sessions/${id}/end`), "Сеанс завершён")) route();
+  };
+  const list = items.length ? h("ul", { class: "sess-list" }, items.slice(0, 8).map((x) => h("li", {},
+    h("div", { class: "grow" }, h("b", {}, SESSION_KIND[x.kind] || SESSION_KIND[""]), h("span", {}, `${x.device}, ${dateTime(x.created_at)}`)),
+    h("button", { class: "btn small ghost", type: "button", onclick: (e) => end(e, x.id) }, "Завершить")))) : null;
+  return h("div", { class: "sec-item" + (items.length ? "" : " ok") },
+    h("span", { class: "sec-dot", "aria-hidden": "true" }, items.length ? "" : "✓"),
+    h("div", { class: "grow" }, h("b", {}, "Кто ещё вошёл"),
+      h("p", {}, items.length ? `Кроме этого устройства открыто сеансов: ${items.length}. Незнакомый — завершите.`
+        : "Кроме этого устройства, в аккаунт никто не вошёл."),
+      list,
+      items.length > 8 ? h("p", { class: "hint" }, `И ещё ${items.length - 8}.`) : null,
+      items.length ? h("div", { class: "actions" }, h("button", { class: "btn small", onclick: async (e) => {
+        if (!confirm("Выйти на всех других устройствах? Кто входил по вашему паролю, потеряет доступ, пока не войдёт снова.")) return;
+        const r = await act(e.currentTarget, () => api("POST", "/api/auth/logout-all"));
+        if (r) { toast(`Завершено сеансов: ${r.ended}`); route(); }
+      } }, "Завершить все")) : null));
 }
 
 // ---------- мои боты ----------

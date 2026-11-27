@@ -53,12 +53,21 @@ def check_login_widget(data: dict[str, Any], bot_token: str) -> dict:
     return {"id": int(data["id"]), "username": data.get("username"), "first_name": data.get("first_name")}
 
 
-async def create_session(app: App, user_id: int, user_agent: str) -> str:
+async def create_session(app: App, user_id: int, user_agent: str, kind: str = "") -> str:
     token = new_token(32)
-    await app.db.run("INSERT INTO sessions(token_hash, user_id, created_at, expires_at, user_agent) "
-                     "VALUES (?, ?, ?, ?, ?)", app.vault.hash(token), user_id, now(), now() + SESSION_TTL,
-                     user_agent[:300])
+    await app.db.run("INSERT INTO sessions(token_hash, user_id, created_at, expires_at, user_agent, kind) "
+                     "VALUES (?, ?, ?, ?, ?, ?)", app.vault.hash(token), user_id, now(), now() + SESSION_TTL,
+                     user_agent[:300], kind)
     return token
+
+
+def device_name(user_agent: str) -> str:
+    ua = user_agent or ""
+    for key, name in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows"),
+                      ("Macintosh", "Mac"), ("Mac OS", "Mac"), ("Linux", "Linux")):
+        if key in ua:
+            return name
+    return "Неизвестное устройство"
 
 
 def session_token(request: Request) -> str | None:

@@ -161,6 +161,8 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX audit_time ON audit(created_at);
     """,
+    # 2: откуда открыт сеанс (кабинет в Telegram, пароль, ссылка из бота, виджет) — для списка «Кто ещё вошёл»
+    "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
 ]
 
 

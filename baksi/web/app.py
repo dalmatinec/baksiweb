@@ -22,7 +22,7 @@ from ..cryptopay import PaymentError
 from ..db import now
 from ..instances import InstanceError
 from .security import (SESSION_COOKIE, SESSION_TTL, RateLimiter, check_login_widget, check_webapp_init_data,
-                       create_session, current_user, owner_user, session_token)
+                       create_session, current_user, device_name, owner_user, session_token)
 
 log = logging.getLogger("baksi.web")
 STATIC = Path(__file__).parent / "static"
@@ -110,7 +110,7 @@ def create_web(app: App) -> FastAPI:
         if not row:
             return RedirectResponse("/app#/expired", status_code=303)
         await app.db.run("DELETE FROM login_tokens WHERE token_hash = ?", h)  # одноразовая
-        token = await create_session(app, row["user_id"], request.headers.get("user-agent", ""))
+        token = await create_session(app, row["user_id"], request.headers.get("user-agent", ""), "link")
         target = next if next.startswith("/app") and "//" not in next else "/app"
         resp = RedirectResponse(target, status_code=303)
         set_cookie(resp, token)
@@ -123,7 +123,16 @@ def create_web(app: App) -> FastAPI:
         if not tg.get("id"):
             raise HTTPException(401, "Нет данных пользователя")
         user, _ = await app.billing.ensure_user(int(tg["id"]), tg.get("username"), tg.get("first_name"))
-        token = await create_session(app, user["id"], request.headers.get("user-agent", ""))
+        # Кабинет открывают из бота каждый раз заново: если сеанс этого же человека ещё действует,
+        # отдаём его, а не плодим новые. Сеансов кабинета в Telegram держим не больше трёх (телефон, ПК, планшет).
+        token = session_token(request)
+        if not (token and await app.db.value(
+                "SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?",
+                app.vault.hash(token), user["id"], now())):
+            token = await create_session(app, user["id"], request.headers.get("user-agent", ""), "tg")
+            await app.db.run("DELETE FROM sessions WHERE user_id = ? AND kind = 'tg' AND token_hash NOT IN "
+                             "(SELECT token_hash FROM sessions WHERE user_id = ? AND kind = 'tg' "
+                             "ORDER BY created_at DESC, rowid DESC LIMIT 3)", user["id"], user["id"])
         resp = JSONResponse({"ok": True, "token": token})
         set_cookie(resp, token)
         return resp
@@ -139,7 +148,7 @@ def create_web(app: App) -> FastAPI:
         except HTTPException:
             return RedirectResponse("/app#/expired", status_code=303)
         user, _ = await app.billing.ensure_user(tg["id"], tg["username"], tg["first_name"])
-        token = await create_session(app, user["id"], request.headers.get("user-agent", ""))
+        token = await create_session(app, user["id"], request.headers.get("user-agent", ""), "widget")
         resp = RedirectResponse("/app", status_code=303)
         set_cookie(resp, token)
         return resp
@@ -149,7 +158,7 @@ def create_web(app: App) -> FastAPI:
         limiter.check(client_ip(request), "auth", 20, 60)
         tg = check_login_widget(body, app.hub_token)
         user, _ = await app.billing.ensure_user(tg["id"], tg["username"], tg["first_name"])
-        token = await create_session(app, user["id"], request.headers.get("user-agent", ""))
+        token = await create_session(app, user["id"], request.headers.get("user-agent", ""), "widget")
         resp = JSONResponse({"ok": True})
         set_cookie(resp, token)
         return resp
@@ -170,7 +179,7 @@ def create_web(app: App) -> FastAPI:
         user = await app.db.one("SELECT banned FROM users WHERE id = ?", uid)
         if user and user["banned"] and not app.is_owner(uid):
             raise HTTPException(403, "Доступ ограничен")
-        return logged_in(request, await create_session(app, uid, request.headers.get("user-agent", "")))
+        return logged_in(request, await create_session(app, uid, request.headers.get("user-agent", ""), "pw"))
 
     @web.post("/api/auth/signup")
     async def auth_signup(request: Request, body: dict = Body(...)):
@@ -191,7 +200,7 @@ def create_web(app: App) -> FastAPI:
             if not await app.accounts.get_token("su", token):
                 raise HTTPException(410, "Время на подтверждение вышло. Начните регистрацию заново.")
             return {"pending": True}
-        return logged_in(request, await create_session(app, uid, request.headers.get("user-agent", "")))
+        return logged_in(request, await create_session(app, uid, request.headers.get("user-agent", ""), "pw"))
 
     @web.post("/api/auth/logout")
     async def logout(request: Request):
@@ -214,11 +223,23 @@ def create_web(app: App) -> FastAPI:
         return {"ok": True, "ended": int(ended or 0)}
 
     @web.get("/api/auth/sessions")
-    async def sessions_count(request: Request, user=Depends(current_user)):
+    async def sessions_list(request: Request, user=Depends(current_user)):
+        """Кто ещё вошёл в аккаунт: устройство, способ входа, когда."""
         token = session_token(request)
-        n = await app.db.value("SELECT COUNT(*) FROM sessions WHERE user_id = ? AND token_hash != ? AND expires_at > ?",
-                               user["id"], app.vault.hash(token) if token else "", now(), default=0)
-        return {"others": int(n or 0)}
+        keep = app.vault.hash(token) if token else ""
+        rows = await app.db.all("SELECT rowid AS id, kind, user_agent, created_at FROM sessions "
+                                "WHERE user_id = ? AND token_hash != ? AND expires_at > ? ORDER BY created_at DESC",
+                                user["id"], keep, now())
+        items = [{"id": r["id"], "kind": r["kind"], "device": device_name(r["user_agent"]),
+                  "created_at": r["created_at"]} for r in rows]
+        return {"others": len(items), "items": items[:50]}
+
+    @web.post("/api/auth/sessions/{sid}/end")
+    async def session_end(sid: int, request: Request, user=Depends(current_user)):
+        token = session_token(request)
+        keep = app.vault.hash(token) if token else ""
+        await app.db.run("DELETE FROM sessions WHERE rowid = ? AND user_id = ? AND token_hash != ?", sid, user["id"], keep)
+        return {"ok": True}
 
     # --- публичное ------------------------------------------------------------
     @web.get("/api/config")

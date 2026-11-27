@@ -153,6 +153,44 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(guest.post("/api/auth/login", json={"login": "owner1", "password": "goodpass1"},
                                     headers=hdr).status_code, 401)
 
+    async def test_miniapp_reuses_session(self):
+        """Каждое открытие кабинета из бота не должно добавлять новый сеанс."""
+        import hashlib, hmac, json, time
+        from urllib.parse import urlencode
+        from baksi.web.app import create_web
+
+        def init_data(uid):
+            data = {"auth_date": str(int(time.time())), "user": json.dumps({"id": uid, "first_name": "X"})}
+            check = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+            secret = hmac.new(b"WebAppData", self.app.hub_token.encode(), hashlib.sha256).digest()
+            return urlencode(data | {"hash": hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()})
+
+        hdr = {"x-baksi": "1"}
+        phone = TestClient(create_web(self.app), base_url="https://testserver")
+        for _ in range(10):  # открыл кабинет 10 раз
+            self.assertEqual(phone.post("/api/auth/webapp", json={"init_data": init_data(OLD)}, headers=hdr).status_code, 200)
+        count = lambda: self.app.db.value("SELECT COUNT(*) FROM sessions WHERE user_id = ?", OLD)
+        self.assertEqual(await count(), 1)
+        # разные устройства без cookie: не больше трёх сеансов кабинета
+        for _ in range(5):
+            TestClient(create_web(self.app), base_url="https://testserver").post(
+                "/api/auth/webapp", json={"init_data": init_data(OLD)}, headers=hdr)
+        self.assertEqual(await count(), 3)
+        # человек по паролю виден в списке, его сеанс можно завершить отдельно
+        await self.acc.set_password(OLD, "owner1", "goodpass1")
+        guest = TestClient(create_web(self.app), base_url="https://testserver",
+                           headers={"user-agent": "Mozilla/5.0 (Linux; Android 14)"})
+        guest.post("/api/auth/login", json={"login": "owner1", "password": "goodpass1"}, headers=hdr)
+        me = TestClient(create_web(self.app), base_url="https://testserver")
+        me.post("/api/auth/webapp", json={"init_data": init_data(OLD)}, headers=hdr)
+        items = me.get("/api/auth/sessions").json()["items"]
+        pw = [x for x in items if x["kind"] == "pw"]
+        self.assertEqual(len(pw), 1)
+        self.assertEqual(pw[0]["device"], "Android")
+        me.post(f"/api/auth/sessions/{pw[0]['id']}/end", headers=hdr)
+        self.assertEqual(guest.get("/api/me").status_code, 401)
+        self.assertEqual(me.get("/api/me").status_code, 200)
+
     async def test_recovery_key_transfer_after_24h(self):
         iid = await self.make_account_with_bot()
         await self.acc.set_password(OLD, "oldlogin", "goodpass1")

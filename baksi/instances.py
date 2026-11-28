@@ -17,6 +17,7 @@ from .notify import Notifier
 from .supervisor import Supervisor
 from .tg import BotInfo, NetworkError, TokenError, check_token
 
+MAX_MIRRORS = 300  # зеркал у одного бота: все в одном процессе, но каждое - своё соединение с Telegram
 log = logging.getLogger("baksi.instances")
 
 STATUS_TEXT = {
@@ -145,14 +146,33 @@ class Instances:
 
     # --- зеркала --------------------------------------------------------------
     async def mirrors(self, instance_id: int) -> list[Any]:
-        return await self.db.all("SELECT id, bot_id, username, name, bad, created_at FROM mirrors "
+        return await self.db.all("SELECT id, bot_id, username, name, bad, created_at, created_by FROM mirrors "
                                  "WHERE instance_id = ? ORDER BY id", instance_id)
 
-    async def add_mirror(self, user_id: int | None, instance_id: int, token: str) -> BotInfo:
-        """Зеркало: ещё один бот, который работает как основной (то же меню, та же база людей)."""
-        row = await self.get(instance_id, user_id)
-        if not row["token_enc"]:
+    async def check_mirrors_allowed(self, row: Any) -> None:
+        """Зеркала - только у оплаченного основного бота с действующей подпиской."""
+        if not row["token_enc"] or not row["bot_id"]:
             raise InstanceError("Сначала подключите основного бота")
+        if row["trial"]:
+            raise InstanceError("Зеркала доступны после оплаты основного бота")
+        if not self.sup.is_paid(row):
+            raise InstanceError("Подписка основного бота закончилась: продлите её, и зеркала снова можно добавлять")
+
+    async def add_mirror(self, user_id: int | None, instance_id: int, token: str,
+                         created_by: int | None = None) -> BotInfo:
+        """Зеркало: ещё один бот, который работает как основной (то же меню, та же база людей).
+        created_by - человек из бота, создавший себе личное зеркало (/mirror), иначе добавил владелец."""
+        row = await self.get(instance_id, user_id)
+        await self.check_mirrors_allowed(row)
+        if created_by is not None:
+            if not json.loads(row["settings"] or "{}").get("user_mirrors", True):
+                raise InstanceError("Владелец бота выключил создание зеркал")
+            if await self.db.value("SELECT 1 FROM mirrors WHERE instance_id = ? AND created_by = ? AND bad = 0",
+                                   instance_id, created_by):
+                raise InstanceError("У вас уже есть зеркало этого бота")
+        if await self.db.value("SELECT COUNT(*) FROM mirrors WHERE instance_id = ? AND bad = 0",
+                               instance_id, default=0) >= MAX_MIRRORS:
+            raise InstanceError(f"У бота уже {MAX_MIRRORS} зеркал, больше нельзя")
         try:
             info = await check_token(token, self.cfg.proxy_url)
         except NetworkError:
@@ -170,15 +190,25 @@ class Instances:
             raise InstanceError(f"@{info.username} уже зеркало" +
                                 (" этого бота" if mirror["instance_id"] == instance_id else " другого бота"))
         try:
-            await self.db.run("INSERT INTO mirrors(instance_id, token_enc, bot_id, username, name, created_at) "
-                              "VALUES (?, ?, ?, ?, ?, ?)", instance_id, self.vault.encrypt(token.strip()), info.id,
-                              info.username, info.name, now())
+            await self.db.run("INSERT INTO mirrors(instance_id, token_enc, bot_id, username, name, created_at, "
+                              "created_by) VALUES (?, ?, ?, ?, ?, ?, ?)", instance_id,
+                              self.vault.encrypt(token.strip()), info.id, info.username, info.name, now(), created_by)
         except sqlite3.IntegrityError:
             raise InstanceError(f"@{info.username} уже подключён")
-        await self.db.audit(user_id, "mirror.add", f"instance:{instance_id}", f"@{info.username}")
-        log.info("Копия %s: зеркало @%s", instance_id, info.username)
-        await self.sup.restart(instance_id)
+        await self.db.audit(user_id or created_by, "mirror.add", f"instance:{instance_id}",
+                            f"@{info.username}" + (f" от {created_by}" if created_by else ""))
+        log.info("Копия %s: зеркало @%s%s", instance_id, info.username, f" (создал {created_by})" if created_by else "")
+        await self.sup.sync_mirrors(instance_id)  # бот подхватит зеркало сам, без перезапуска
+        self.sup.poke()
         return info
+
+    async def set_people_mirrors(self, user_id: int | None, instance_id: int, on: bool) -> None:
+        row = await self.get(instance_id, user_id)
+        settings = json.loads(row["settings"] or "{}")
+        settings["user_mirrors"] = bool(on)
+        await self.db.run("UPDATE instances SET settings = ? WHERE id = ?", json.dumps(settings, ensure_ascii=False),
+                          instance_id)
+        await self.sup.sync_mirrors(instance_id)
 
     async def _mirror(self, user_id: int | None, instance_id: int, mirror_id: int) -> Any:
         await self.get(instance_id, user_id)
@@ -191,12 +221,16 @@ class Instances:
         m = await self._mirror(user_id, instance_id, mirror_id)
         await self.db.run("DELETE FROM mirrors WHERE id = ?", mirror_id)
         await self.db.audit(user_id, "mirror.remove", f"instance:{instance_id}", f"@{m['username']}")
+        await self.sup.sync_mirrors(instance_id)
         await self.sup.restart(instance_id)
         return m["username"]
 
     async def promote_mirror(self, user_id: int | None, instance_id: int, mirror_id: int) -> BotInfo:
         """Сделать зеркало основным. Прежний основной, если жив, становится зеркалом."""
         m = await self._mirror(user_id, instance_id, mirror_id)
+        if m["created_by"]:
+            raise InstanceError("Это личное зеркало человека из бота: в Telegram оно принадлежит ему, "
+                                "основным его делать нельзя")
         token = self.vault.decrypt(m["token_enc"])
         if not token:
             raise InstanceError("Токен зеркала не расшифровать: сменился SECRET_KEY. Удалите зеркало и добавьте снова")
@@ -361,6 +395,11 @@ class Instances:
         if kind == "bot_bad":
             await self._bot_bad(row, int(event.get("bot_id") or 0))
             return
+        if kind == "mirror_request":  # человек из бота хочет личное зеркало: Telegram создаст его через хаб
+            uid = int(event.get("user_id") or 0)
+            if uid:
+                await self.db.set_setting(f"qb:{uid}", {"iid": instance_id, "kind": "people", "at": int(time.time())})
+            return
         if kind == "announced":
             await self.db.run("UPDATE instances SET announce = '' WHERE id = ?", instance_id)
             self.notifier.send(row["user_id"], f"📣 Людям зеркал отправлено сообщение про новый основной бот "
@@ -426,9 +465,11 @@ class Instances:
             if not m or m["bad"]:
                 return
             await self.db.run("UPDATE mirrors SET bad = 1 WHERE id = ?", m["id"])
-            self.notifier.send(row["user_id"], f"🪞 Telegram снёс зеркало @{m['username']} бота "
-                                               f"@{row['bot_username']}. Бот работает дальше без него. Удалите "
-                                               "зеркало в карточке бота или добавьте новое.")
+            if not m["created_by"]:  # про личные зеркала людей владельцу не пишем: их может быть много
+                self.notifier.send(row["user_id"], f"🪞 Telegram снёс зеркало @{m['username']} бота "
+                                                   f"@{row['bot_username']}. Бот работает дальше без него. Удалите "
+                                                   "зеркало в карточке бота или добавьте новое.")
+            await self.sup.sync_mirrors(iid)
         await self.db.audit(None, "bot_bad", f"instance:{iid}", str(bot_id))
         self.sup.status_cache.pop(iid, None)
         asyncio.create_task(self.sup.restart(iid))  # перезапуск без мёртвого токена; не ждём - мы внутри чтения его вывода

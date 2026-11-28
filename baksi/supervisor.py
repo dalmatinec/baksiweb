@@ -60,6 +60,7 @@ class Proc:
     stopping: bool = False
     starting: bool = False      # запуск уже запланирован: второй раз не запускаем (иначе два процесса на один токен)
     restart_pending: bool = False  # просили перезапустить, пока шёл запуск
+    entry: str = ""             # что запущено: модуль или «ожидайте» (основного бота снесли)
     saw_unauthorized: bool = False
     rss_mb: float = 0.0
     over_limit: int = 0         # сколько проверок подряд память выше лимита
@@ -126,6 +127,7 @@ class Supervisor:
         self.procs: dict[int, Proc] = {}
         self.status_cache: dict[int, tuple[str, str]] = {}
         self.ui: dict[str, dict] = {}  # оформление от владельца по типам ботов (settings ui:<slug>)
+        self.platform_extra: dict[str, Any] = {}  # общее для всех ботов: хаб-бот, можно ли создавать зеркала
         self.start_sem = asyncio.Semaphore(3)
         self.wake = asyncio.Event()
         self.closing = False
@@ -260,7 +262,8 @@ class Supervisor:
             if proc.running:
                 state = json.loads(inst["state"] or "{}")
                 if inst["token_bad"]:
-                    await self._set_status(iid, "running", "Основного бота снесли, работают зеркала. Вставьте новый токен")
+                    await self._set_status(iid, "running", "Основного бота снесли: зеркала просят людей подождать. "
+                                                           "Вставьте новый токен")
                 elif module.needs_bind and not state.get("chat_id"):
                     await self._set_status(iid, "waiting_bind", "Привяжите группу командой /bind")
                 else:
@@ -291,7 +294,29 @@ class Supervisor:
                 self.procs.pop(iid, None)
 
     # --- запуск / остановка ---------------------------------------------------
-    def write_platform_file(self, inst: Any, data_dir: Path) -> None:
+    @staticmethod
+    def is_paid(inst: Any) -> bool:
+        """Основной бот оплачен и подписка действует (не пробный период): только тогда можно зеркала."""
+        return (not inst["trial"] and not inst["frozen"] and not inst["expired_at"]
+                and (bool(inst["forever"]) or (inst["expires_at"] or 0) > now()))
+
+    async def sync_mirrors(self, instance_id: int) -> None:
+        """Зеркала поменялись: переписать platform.json и mirror_tokens.json - бот подхватит новые сам."""
+        inst = await self.db.one("SELECT * FROM instances WHERE id = ?", instance_id)
+        if not inst:
+            return
+        data_dir = self.cfg.instances_dir / str(instance_id)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        mirrors = await self.db.all("SELECT * FROM mirrors WHERE instance_id = ? ORDER BY id", instance_id)
+        self.write_platform_file(inst, data_dir, mirrors)
+        tokens = [t for t in (self.vault.decrypt(m["token_enc"]) for m in mirrors if not m["bad"]) if t]
+        path = data_dir / "mirror_tokens.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"tokens": tokens}), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+
+    def write_platform_file(self, inst: Any, data_dir: Path, mirrors: list | None = None) -> None:
         settings = json.loads(inst["settings"] or "{}")
         module = self.catalog.get(inst["product"])
         payload = {
@@ -307,14 +332,29 @@ class Supervisor:
             "expires_at": inst["expires_at"],
             "forever": bool(inst["forever"]),
             "ui": self.ui.get(inst["product"], {}),
+            # для зеркал: настоящий основной (когда его снесли, отчитывается зеркало), оплачен ли бот,
+            # хаб-бот платформы (через него Telegram создаёт зеркала людям) и чьи личные зеркала уже есть
+            "bot": {"username": inst["bot_username"] or "", "name": inst["bot_name"] or ""},
+            "paid": self.is_paid(inst),
+            **self.platform_extra,
         }
+        if mirrors is not None:
+            payload["user_mirrors"] = {str(m["created_by"]): m["username"] for m in mirrors
+                                       if m["created_by"] and not m["bad"]}
+        else:
+            old = data_dir / "platform.json"
+            try:  # не затирать список зеркал людей при частичном обновлении
+                payload["user_mirrors"] = json.loads(old.read_text(encoding="utf-8")).get("user_mirrors", {})
+            except (OSError, ValueError):
+                payload["user_mirrors"] = {}
         tmp = data_dir / "platform.json.tmp"
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(data_dir / "platform.json")
 
     async def refresh_platform_files(self, product: str) -> int:
         """Переписать platform.json всех копий типа product: боты подхватят изменения сами, без перезапуска."""
-        rows = await self.db.all("SELECT * FROM instances WHERE product = ? AND deleted_at IS NULL", product)
+        rows = await self.db.all("SELECT * FROM instances WHERE deleted_at IS NULL" +
+                                 ("" if product == "*" else " AND product = ?"), *(() if product == "*" else (product,)))
         n = 0
         for inst in rows:
             data_dir = self.cfg.instances_dir / str(inst["id"])
@@ -354,7 +394,7 @@ class Supervisor:
             await self._set_status(proc.instance_id, "starting", "")
             data_dir = self.cfg.instances_dir / str(proc.instance_id)
             data_dir.mkdir(parents=True, exist_ok=True)
-            self.write_platform_file(inst, data_dir)
+            await self.sync_mirrors(proc.instance_id)
             kit = str(self.cfg.modules_dir / "kit")
             env = {
                 "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -381,18 +421,21 @@ class Supervisor:
             elif inst["announce"]:
                 env["BAKSI_ANNOUNCE"] = inst["announce"]
             proc.log_file = self.cfg.logs_dir / f"{proc.instance_id}.log"
+            # основного снесли: вместо модуля - лёгкий процесс, где зеркала просят людей подождать
+            entry = "baksi_waiting" if main_down else proc.module.entry
+            proc.entry = entry
             proc.saw_unauthorized = False
             proc.stopping = False
             if self.zygote:
                 try:
-                    proc.process = await self.zygote.spawn(proc.module.entry, proc.module.path, env)
+                    proc.process = await self.zygote.spawn(entry, proc.module.path, env)
                 except Exception:
                     log.exception("Запуск через заготовку не удался")
                     proc.process = None
             try:
                 if not proc.process:
                     proc.process = await asyncio.create_subprocess_exec(
-                        sys.executable, "-m", "baksi_launch", proc.module.entry,
+                        sys.executable, "-m", "baksi_launch", entry,
                         cwd=str(proc.module.path), env=env,
                         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.STDOUT, start_new_session=True,

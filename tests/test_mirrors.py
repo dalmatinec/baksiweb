@@ -104,6 +104,12 @@ class World(BaseSession):
         if isinstance(method, M.SetMyCommands):
             self.commands[bot.id] = method.commands
             return True
+        if isinstance(method, M.GetMyCommands):
+            return self.commands.get(bot.id, [])
+        if isinstance(method, M.GetUpdates):
+            import asyncio
+            await asyncio.sleep(0.05)
+            return []
         if isinstance(method, M.SendMessage):
             return self._deliver(bot, method, method.chat_id, {"text": method.text})
         if isinstance(method, M.SendPhoto):
@@ -262,6 +268,82 @@ class Mirrors(unittest.IsolatedAsyncioTestCase):
         await self.hub.close()
         self.hub = await baksi_mirrors.setup(Dispatcher(), self.bots, Path(self.tmp) / "m.db")
         self.assertEqual([b.id for b in self.hub.user_bots(CLIENT)], [222])
+
+
+class PeopleMirrors(unittest.IsolatedAsyncioTestCase):
+    """Под платформой: зеркала на ходу, /mirror для людей, «ваше зеркало готово», «ожидайте»."""
+
+    async def asyncSetUp(self) -> None:
+        import json
+        import baksi_kit
+        self.tmp = Path(tempfile.mkdtemp())
+        os.environ["DATA_DIR"] = str(self.tmp)
+        os.environ.pop("MIRROR_TOKENS", None)
+        self.pfile = self.tmp / "platform.json"
+        self.platform = {"settings": {}, "paid": True, "quick": True, "hub": "hubbot",
+                         "bot": {"username": "shop_bot", "name": "Shop"}, "user_mirrors": {}}
+        self.pfile.write_text(json.dumps(self.platform))
+        os.environ["BAKSI_PLATFORM_FILE"] = str(self.pfile)
+        baksi_kit._platform_cache = None
+        self.world = World()
+        self.bots = baksi_mirrors.create(MAIN, session=self.world)
+        self.dp = Dispatcher()
+        self.hub = await baksi_mirrors.setup(self.dp, self.bots)
+
+    async def asyncTearDown(self) -> None:
+        await self.hub.close()
+        os.environ.pop("BAKSI_PLATFORM_FILE", None)
+
+    def set_platform(self, **kw) -> None:
+        import json
+        import baksi_kit
+        self.platform.update(kw)
+        self.pfile.write_text(json.dumps(self.platform))
+        baksi_kit._platform_cache = None
+
+    async def test_mirror_added_on_the_fly(self):
+        await self.main_commands()
+        b = await self.hub.add_bot(MIRROR)
+        self.assertIsNotNone(b)
+        self.assertEqual([x.id for x in self.hub.bots], [111, 222])
+        self.assertIn(222, self.hub.polling)
+        self.assertEqual([c.command for c in self.world.commands[222]], ["start", "mirror"])
+
+    async def main_commands(self):
+        await self.bots[0].set_my_commands([BotCommand(command="start", description="s")])
+        self.assertEqual([c.command for c in self.world.commands[111]], ["start", "mirror"])
+
+    async def test_mirror_command_flow(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            text, markup = self.hub._mirror_reply(501)
+        url = markup.inline_keyboard[0][0].url
+        self.assertTrue(url.startswith("https://t.me/newbot/hubbot/shop_"), url)
+        self.assertIn("name=Shop", url)
+        self.assertIn('"mirror_request"', out.getvalue())
+        self.set_platform(paid=False)
+        self.assertIn("оплатит", self.hub._mirror_reply(501)[0])
+        self.set_platform(paid=True, settings={"user_mirrors": False})
+        self.assertIn("выключил", self.hub._mirror_reply(501)[0])
+        self.set_platform(settings={}, user_mirrors={"501": "people_bot"})
+        text, markup = self.hub._mirror_reply(501)
+        self.assertIn("@people_bot", text)
+
+    async def test_ready_notice_once(self):
+        self.world.started[111].add(501)
+        self.set_platform(user_mirrors={"501": "people_bot"})
+        await self.hub.tell_ready()
+        await self.hub.tell_ready()
+        got = [x for x in self.world.received(501) if "people_bot" in (x[3].get("text") or "")]
+        self.assertEqual(len(got), 1)
+
+    async def test_waiting_mode_replies_once(self):
+        import baksi_waiting
+        baksi_waiting._told.clear()
+        self.assertTrue(baksi_waiting._should_tell(501))
+        self.assertFalse(baksi_waiting._should_tell(501))
 
 
 class SingleBot(unittest.IsolatedAsyncioTestCase):

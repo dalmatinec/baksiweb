@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import time
 from typing import Any
@@ -368,16 +369,20 @@ async def bot_card(target: Message | CallbackQuery, app: App, instance_id: int, 
             rows.append([b("⚡️ Новый бот в 1 клик", f"qb:{instance_id}:main", style="success")])
         rows.append([b("🔑 Вставить новый токен", f"tok:{instance_id}", style=None if quick else "danger")])
     mirrors = await app.instances.mirrors(instance_id) if v["has_token"] else []
+    people_n = sum(1 for m in mirrors if m["created_by"] and not m["bad"])
+    mirrors = [m for m in mirrors if not m["created_by"]]  # личные зеркала людей - только счётчиком
     live = [m for m in mirrors if not m["bad"]]
-    if v["token_bad"] and live:
-        lines += ["", f"⚠️ <b>Основного бота снесли.</b> Работают зеркала: "
-                      f"{', '.join('@' + esc(m['username']) for m in live)}.",
-                  "Вставьте токен нового бота или сделайте основным зеркало: людям зеркал придёт сообщение."]
+    if v["token_bad"] and (live or people_n):
+        lines += ["", "⚠️ <b>Основного бота снесли.</b> Зеркала просят людей подождать"
+                      + (f": {', '.join('@' + esc(m['username']) for m in live)}" if live else "")
+                      + (f" и ещё {people_n} от людей" if people_n else "") + ".",
+                  "Вставьте токен нового бота или сделайте основным зеркало: всем людям зеркал придёт новая ссылка."]
         if quick:
             rows.append([b("⚡️ Новый основной в 1 клик", f"qb:{instance_id}:main", style="success")])
         rows.append([b("🔑 Вставить новый токен", f"tok:{instance_id}", style=None if quick else "danger")])
-    elif live:
-        lines.append(f"🪞 Зеркала: {', '.join('@' + esc(m['username']) for m in live)}")
+    elif live or people_n:
+        lines.append("🪞 Зеркала: " + ", ".join(["@" + esc(m["username"]) for m in live] +
+                                               ([f"от людей {people_n}"] if people_n else [])))
     if v["bot_changed"]:
         lines += ["", f"🔄 <b>Подключён новый бот вместо @{esc(v['bot_changed']['old'] or '—')}.</b> Что сделать:",
                   esc(v["bot_changed"]["hint"])]
@@ -399,7 +404,7 @@ async def bot_card(target: Message | CallbackQuery, app: App, instance_id: int, 
                      else b("⏸ Остановить", f"pause:{instance_id}"),
                      b("🔁 Перезапустить", f"restart:{instance_id}")])
         rows.append([b("🔑 Сменить токен", f"tok:{instance_id}"),
-                     b(f"🪞 Зеркала ({len(live)})" if mirrors else "🪞 Зеркала", f"mir:{instance_id}")])
+                     b(f"🪞 Зеркала ({len(live) + people_n})" if live or people_n else "🪞 Зеркала", f"mir:{instance_id}")])
         if app.is_owner(uid):
             rows.append([b("📜 Логи", f"logs:{instance_id}")])
     bool_settings = [s for s in v["settings_schema"] if s["type"] == "bool"]
@@ -550,16 +555,23 @@ MIRRORS_ABOUT = ("🪞 <b>Зеркала</b>\n"
 async def mirrors_screen(target: Message | CallbackQuery, app: App, iid: int, note: str = "") -> None:
     uid = target.from_user.id
     row = await app.instances.get(iid, None if app.is_owner(uid) else uid)
-    mirrors = await app.instances.mirrors(iid)
+    all_mirrors = await app.instances.mirrors(iid)
+    mirrors = [m for m in all_mirrors if not m["created_by"]]
+    people = [m for m in all_mirrors if m["created_by"] and not m["bad"]]
+    people_on = json.loads(row["settings"] or "{}").get("user_mirrors", True)
     lines = [MIRRORS_ABOUT, ""]
     if note:
         lines = [note, ""] + lines
-    if mirrors:
-        lines.append(f"Основной: @{esc(row['bot_username'])}" + (" ⛔️ снесён" if row["token_bad"] else ""))
-        for m in mirrors:
-            lines.append(f"{'⛔️' if m['bad'] else '✅'} @{esc(m['username'])}" + (" - снесён" if m["bad"] else ""))
-    else:
-        lines.append("Зеркал пока нет.")
+    if row["trial"] or not app.sup.is_paid(row):
+        lines.append("⚠️ Зеркала доступны после оплаты основного бота.")
+    lines.append(f"Основной: @{esc(row['bot_username'] or '—')}" + (" ⛔️ снесён" if row["token_bad"] else ""))
+    for m in mirrors:
+        lines.append(f"{'⛔️' if m['bad'] else '✅'} @{esc(m['username'])}" + (" - снесён" if m["bad"] else ""))
+    if not mirrors:
+        lines.append("Ваших зеркал пока нет.")
+    lines += ["", f"👥 <b>Зеркала от людей</b>: {'вкл' if people_on else 'выкл'}, создано {len(people)}.",
+              "Любой человек в боте может командой /mirror в 1 клик создать себе личное зеркало. Если основного "
+              "заблокируют, у каждого останется свой вход."]
     rows: list[list] = []
     for m in mirrors:
         rows.append([b(f"⭐ Основным: @{m['username']}", f"mirp:{iid}:{m['id']}") if not m["bad"] else
@@ -570,8 +582,24 @@ async def mirrors_screen(target: Message | CallbackQuery, app: App, iid: int, no
         rows.append([b("🔑 Зеркало по токену", f"mira:{iid}")])
     else:
         rows.append([b("➕ Добавить зеркало", f"mira:{iid}", style="success")])
+    rows.append([b(f"👥 Зеркала от людей: {'вкл' if people_on else 'выкл'}", f"mirpp:{iid}")])
     rows.append([b("⬅️ К боту", f"bot:{iid}")])
     await render(target, "\n".join(lines), kb(*rows))
+
+
+@router.callback_query(F.data.startswith("mirpp:"))
+async def mirror_people_toggle(call: CallbackQuery, app: App) -> None:
+    iid = int(call.data.split(":")[1])
+    uid = call.from_user.id
+    try:
+        row = await app.instances.get(iid, None if app.is_owner(uid) else uid)
+        on = not json.loads(row["settings"] or "{}").get("user_mirrors", True)
+        await app.instances.set_people_mirrors(None if app.is_owner(uid) else uid, iid, on)
+    except InstanceError as exc:
+        await call.answer(str(exc), show_alert=True)
+        return
+    await call.answer("Люди смогут создавать зеркала" if on else "Создание зеркал людьми выключено")
+    await mirrors_screen(call, app, iid)
 
 
 @router.callback_query(F.data.startswith("mir:"))
@@ -686,11 +714,16 @@ async def quick_created(update: ManagedBotUpdated, app: App, bot: Bot) -> None:
     try:
         status, info, iid = await app.quick.on_managed(uid, update.bot_user)
     except InstanceError as exc:
-        await bot.send_message(uid, f"❌ Бот @{esc(update.bot_user.username)} создан, но не подключился: {esc(exc)}",
-                               reply_markup=ReplyKeyboardRemove())
+        try:  # человек из бота мог ни разу не открывать хаб - тогда написать ему нечем
+            await bot.send_message(uid, f"❌ Бот @{esc(update.bot_user.username)} создан, но не подключился: "
+                                        f"{esc(exc)}", reply_markup=ReplyKeyboardRemove())
+        except TelegramBadRequest:
+            pass
+        except Exception:  # noqa: BLE001
+            log.info("Не удалось сообщить %s об ошибке подключения бота: %s", uid, exc)
         return
-    if status == "refreshed":
-        return  # сменили токен в @BotFather: подхватили молча
+    if status in ("refreshed", "people"):
+        return  # сменили токен в @BotFather - подхватили молча; личное зеркало - человеку напишет сам бот
     if status == "attached":
         await bot.send_message(uid, f"✅ Бот @{esc(info.username)} создан и подключён, запускается.",
                                reply_markup=ReplyKeyboardRemove())

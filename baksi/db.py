@@ -178,6 +178,8 @@ MIGRATIONS: list[str] = [
     CREATE INDEX mirrors_instance ON mirrors(instance_id);
     ALTER TABLE instances ADD COLUMN announce TEXT NOT NULL DEFAULT '';
     """,
+    # 4: зеркала, созданные людьми бота (/mirror в самом боте); NULL - добавил владелец
+    "ALTER TABLE mirrors ADD COLUMN created_by INTEGER",
 ]
 
 

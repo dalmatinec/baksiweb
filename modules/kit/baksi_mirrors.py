@@ -16,6 +16,9 @@ Telegram же считает их разными ботами, и у каждо�
 - команды меню, описание бота - сразу у всех ботов.
 
 Одинаковые сообщения из группы, где состоят несколько ботов, обрабатываются один раз.
+Новое зеркало подхватывается на ходу (платформа дописывает mirror_tokens.json), без перезапуска бота.
+Люди бота могут создать себе личное зеркало командой /mirror (если владелец не выключил): Telegram создаёт бота
+по ссылке хаб-бота платформы, платформа подключает его зеркалом, а человеку приходит «ваше зеркало готово».
 Telegram отклонил токен (бота снесли) - сообщаем платформе, она перезапустит бота без него.
 Без зеркал (один токен) всё работает как обычный aiogram Bot, без лишней работы.
 """
@@ -30,12 +33,13 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from aiogram import Bot
+from aiogram import Bot, F
 from aiogram import methods as M
+from aiogram.filters import Command
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter,
                                 TelegramUnauthorizedError)
-from aiogram.types import BufferedInputFile, Message, MessageId, Update
+from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, Message, MessageId, Update
 
 log = logging.getLogger("baksi_mirrors")
 
@@ -58,6 +62,8 @@ CACHE_MESSAGES = 3000     # последние входящие сообщени
 OWNERS = 50000            # чьё сообщение (chat_id, message_id) -> bot_id
 FILES = 5000              # file_id одного бота -> file_id другого
 LINK_REFRESH = 3600       # как часто обновлять в базе «когда человек был в этом боте»
+WATCH_EVERY = 5           # как часто смотреть, не добавила ли платформа зеркало
+MIRROR_COMMAND = BotCommand(command="mirror", description="🪞 Своё зеркало бота")
 
 
 def hub() -> "Hub | None":
@@ -82,6 +88,8 @@ class MBot(Bot):
     mirror_hub: "Hub | None" = None
 
     async def __call__(self, method, request_timeout=None):  # type: ignore[override]
+        if isinstance(method, M.SetMyCommands) and method.scope is None:
+            method = _with_mirror_command(method)
         h = self.mirror_hub
         if h is None:
             return await Bot.__call__(self, method, request_timeout)
@@ -92,6 +100,38 @@ class MBot(Bot):
                 h.mark_bad(self)
                 raise
         return await h.call(self, method, request_timeout)
+
+
+def _platform() -> dict:
+    try:
+        from baksi_kit import platform
+        return platform()
+    except Exception:  # noqa: BLE001 - вне платформы
+        return {}
+
+
+def people_mirrors_on() -> bool:
+    p = _platform()
+    return bool(p) and bool(p.get("settings", {}).get("user_mirrors", True))
+
+
+def _with_mirror_command(method: Any) -> Any:
+    """В меню команд бота - «/mirror», если владелец разрешил людям создавать зеркала."""
+    if not people_mirrors_on() or any(c.command == "mirror" for c in method.commands):
+        return method
+    return method.model_copy(update={"commands": [*method.commands, MIRROR_COMMAND]})
+
+
+def suggest_username(base: str) -> str:
+    import re
+    import secrets
+    import string
+    base = re.sub(r"[^a-z0-9_]", "", (base or "").lower()).strip("_")
+    base = re.sub(r"_?bot$", "", base)
+    if not base or not base[0].isalpha():
+        base = "b" + base
+    rnd = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(5))
+    return f"{base[:20].rstrip('_')}_{rnd}_bot"
 
 
 def tokens_from_env(token: str) -> list[str]:
@@ -127,12 +167,19 @@ async def setup(dp, bots: list[MBot], db_path: Path | None = None) -> "Hub":
     """Подключить зеркала к диспетчеру. Вызывать сразу после создания dp, до остальных middleware."""
     global _hub
     from baksi_kit import data_dir
-    h = Hub(bots, db_path or data_dir() / "mirrors.db")
+    from baksi_kit import in_platform
+    h = Hub(bots, db_path or data_dir() / "mirrors.db", always_db=in_platform())
+    h.dp = dp
     for b in bots:
         b.mirror_hub = h
     dp.update.outer_middleware(_Middleware(h))
     _hub = h
     await h.check_tokens()
+    if in_platform():
+        # прямо на диспетчере: срабатывает раньше роутеров модуля (у Экспресса «любое сообщение - в группу»)
+        dp.message.register(h.mirror_command, Command("mirror"), F.chat.type == "private")
+        dp.callback_query.register(h.mirror_callback, F.data == "kmir:new")
+        h.tasks.append(asyncio.create_task(h.watch()))
     announce = os.environ.get("BAKSI_ANNOUNCE", "").strip().lstrip("@")
     if announce and len(h.bots) > 1:
         h.tasks.append(asyncio.create_task(h.announce(announce)))
@@ -140,7 +187,10 @@ async def setup(dp, bots: list[MBot], db_path: Path | None = None) -> "Hub":
 
 
 class Hub:
-    def __init__(self, bots: list[MBot], db_path: Path) -> None:
+    def __init__(self, bots: list[MBot], db_path: Path, always_db: bool = False) -> None:
+        self.dp: Any = None
+        self.polling: dict[int, asyncio.Task] = {}
+        self._tokens_mtime = 0.0
         self.bots = bots
         self.by_id = {b.id: b for b in bots}
         self.main_down = os.environ.get("BAKSI_MAIN_DOWN") == "1"
@@ -153,7 +203,7 @@ class Hub:
         self.seen: OrderedDict[tuple, float] = OrderedDict()
         self.tasks: list[asyncio.Task] = []
         self.db: sqlite3.Connection | None = None
-        if len(bots) > 1:
+        if len(bots) > 1 or always_db:
             self.db = sqlite3.connect(str(db_path), isolation_level=None, check_same_thread=False)
             self.db.executescript("""
                 PRAGMA journal_mode = WAL;
@@ -161,6 +211,8 @@ class Hub:
                     at INTEGER NOT NULL, PRIMARY KEY (user_id, bot_id));
                 CREATE TABLE IF NOT EXISTS announced (username TEXT NOT NULL, user_id INTEGER NOT NULL,
                     PRIMARY KEY (username, user_id));
+                CREATE TABLE IF NOT EXISTS ready_sent (user_id INTEGER NOT NULL, username TEXT NOT NULL,
+                    PRIMARY KEY (user_id, username));
             """)
             for uid, bid, at in self.db.execute("SELECT user_id, bot_id, at FROM links"):
                 self.links.setdefault(uid, {})[bid] = float(at)
@@ -615,8 +667,128 @@ class Hub:
         log.info("Уведомление о новом основном боте @%s: отправлено %s, не доставлено %s", username, sent, failed)
         emit("announced", username=username, sent=sent, failed=failed)
 
+    # --- зеркала на ходу ------------------------------------------------------------
+    async def watch(self) -> None:
+        """Платформа добавила зеркало (владелец или человек из бота) - запускаем его без перезапуска бота.
+        Человеку, создавшему личное зеркало, сообщаем, что оно готово."""
+        from baksi_kit import data_dir
+        path = data_dir() / "mirror_tokens.json"
+        while True:
+            await asyncio.sleep(WATCH_EVERY)
+            try:
+                st = path.stat().st_mtime if path.exists() else 0
+                if st and st != self._tokens_mtime:
+                    self._tokens_mtime = st
+                    import json
+                    tokens = json.loads(path.read_text(encoding="utf-8")).get("tokens", [])
+                    known = {b.token for b in self.bots}
+                    for t in tokens:
+                        if t not in known:
+                            await self.add_bot(t)
+                await self.tell_ready()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - сторож не должен падать
+                log.exception("Зеркала: не удалось проверить новые")
+
+    async def add_bot(self, token: str) -> MBot | None:
+        main = self.bots[0]
+        b = MBot(token, session=main.session, default=main.default)
+        b.mirror_hub = self
+        try:
+            await Bot.__call__(b, M.GetMe())
+            await Bot.__call__(b, M.DeleteWebhook(drop_pending_updates=False))
+        except TelegramUnauthorizedError:
+            self.mark_bad(b)
+            return None
+        except Exception:  # noqa: BLE001 - сеть: попробуем при следующем изменении файла
+            self._tokens_mtime = 0.0
+            return None
+        self.bots.append(b)
+        self.by_id[b.id] = b
+        if self.db is None:
+            return b
+        try:  # то же меню команд, что у основного
+            cmds = await Bot.__call__(main, M.GetMyCommands())
+            if cmds:
+                await Bot.__call__(b, _with_mirror_command(M.SetMyCommands(commands=cmds)))
+        except Exception:  # noqa: BLE001
+            pass
+        if self.dp is not None:
+            dp = self.dp
+            self.polling[b.id] = asyncio.create_task(dp._polling(
+                bot=b, handle_as_tasks=True, polling_timeout=10, allowed_updates=dp.resolve_used_update_types(),
+                **{"dispatcher": dp, "bots": self.bots, **dp.workflow_data}))
+        log.info("Зеркало %s подключено на ходу", b.id)
+        return b
+
+    async def tell_ready(self) -> None:
+        if not self.db:
+            return
+        mine = _platform().get("user_mirrors") or {}
+        if not mine:
+            return
+        from baksi_kit import btn, kb, ui_text
+        for uid_s, username in mine.items():
+            uid = int(uid_s)
+            if self.db.execute("SELECT 1 FROM ready_sent WHERE user_id = ? AND username = ?",
+                               (uid, username)).fetchone():
+                continue
+            text = ui_text("mirror_ready", "✅ <b>Ваше зеркало @{username} готово.</b>\nОткройте его и нажмите «Старт». "
+                                           "Если основной бот заблокируют, в зеркале всё продолжит работать.")
+            markup = kb([[btn(f"Открыть @{username}", url=f"https://t.me/{username}", style="success")]])
+            ok = False
+            for b in self.candidates(self.main(), uid):  # бот, где человек уже есть (в новом зеркале его ещё нет)
+                try:
+                    await Bot.__call__(b, M.SendMessage(chat_id=uid, text=text.replace("{username}", username),
+                                                        parse_mode="HTML", reply_markup=markup))
+                    ok = True
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+            # не дошло (человек заблокировал бота) - больше не пытаемся
+            self.db.execute("INSERT OR IGNORE INTO ready_sent(user_id, username) VALUES (?, ?)", (uid, username))
+            if ok:
+                log.info("Человеку %s сообщено о его зеркале @%s", uid, username)
+
+    # --- /mirror: личное зеркало для человека из бота -----------------------------------
+    def _mirror_reply(self, uid: int) -> tuple[str, Any]:
+        from baksi_kit import btn, emit, kb, ui_text
+        p = _platform()
+        main = p.get("bot") or {}
+        if not people_mirrors_on():
+            return ui_text("mirror_off", "Владелец бота выключил создание зеркал."), None
+        if not p.get("paid"):
+            return "Зеркала появятся, когда владелец оплатит бота.", None
+        if not p.get("quick") or not p.get("hub"):
+            return "Создание зеркал сейчас недоступно, попробуйте позже.", None
+        have = (p.get("user_mirrors") or {}).get(str(uid))
+        if have:
+            return (f"🪞 Ваше зеркало: @{have}\nОткройте его и нажмите «Старт». Если основной бот заблокируют, "
+                    "в зеркале всё продолжит работать.",
+                    kb([[btn(f"Открыть @{have}", url=f"https://t.me/{have}", style="success")]]))
+        name = (main.get("name") or "Bot")[:64]
+        username = suggest_username(main.get("username") or "mirror")
+        emit("mirror_request", user_id=uid)
+        from urllib.parse import quote
+        url = f"https://t.me/newbot/{p['hub']}/{username}?name={quote(name)}"
+        text = ui_text("mirror_create",
+                       "🪞 <b>Своё зеркало бота</b>\nЭто ваша личная копия этого бота: то же меню, всё то же самое. "
+                       "Если основной бот заблокируют, вы не потеряетесь - зеркало продолжит работать.\n\n"
+                       "Нажмите кнопку и в окне Telegram - «Создать». Имя и адрес уже заполнены.")
+        return text, kb([[btn("⚡️ Создать зеркало", url=url, style="success")]])
+
+    async def mirror_command(self, message: Message) -> None:
+        text, markup = self._mirror_reply(message.from_user.id)
+        await message.answer(text, reply_markup=markup, parse_mode="HTML")
+
+    async def mirror_callback(self, call: CallbackQuery) -> None:
+        text, markup = self._mirror_reply(call.from_user.id)
+        await call.message.answer(text, reply_markup=markup, parse_mode="HTML")
+        await call.answer()
+
     async def close(self) -> None:
-        for t in self.tasks:
+        for t in [*self.tasks, *self.polling.values()]:
             t.cancel()
         if self.db:
             self.db.close()
@@ -639,7 +811,7 @@ class _Middleware(BaseMiddleware):
 
     async def __call__(self, handler, event: Update, data: dict) -> Any:
         h = self.h
-        if len(h.bots) < 2:
+        if len(h.bots) < 2 and h.db is None:
             return await handler(event, data)
         bot = data.get("bot")
         chat = data.get("event_chat")

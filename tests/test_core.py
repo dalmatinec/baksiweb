@@ -255,7 +255,8 @@ class SupervisorTests(Base):
         self.assertEqual(view["bot_changed"]["old"], "old_bot")
 
     async def test_mirrors_lifecycle(self):
-        """Зеркала: запуск с ними, основной снесли - работают зеркала, новый токен - уведомление людям зеркал."""
+        """Зеркала: только у оплаченного, подхватываются на ходу, основного снесли - «ожидайте», новый токен -
+        уведомление людям зеркал, личные зеркала людей."""
         import baksi.instances as inst_mod
         from baksi.instances import InstanceError
         from baksi.tg import BotInfo
@@ -273,7 +274,8 @@ class SupervisorTests(Base):
         iid = await self._instance("good")
         await self.db.run("UPDATE instances SET bot_id = 123456, bot_username = 'main_bot', state = ? WHERE id = ?",
                           json.dumps({"chat_id": -100, "title": "G"}), iid)
-        names = {"123456": "main_bot", "222222": "mirror_a", "333333": "new_bot", "444444": "mirror_b"}
+        names = {"123456": "main_bot", "222222": "mirror_a", "333333": "new_bot", "444444": "mirror_b",
+                 "555555": "people_bot", "666666": "people2_bot"}
 
         async def fake_check(token, proxy=""):
             bid = token.split(":")[0]
@@ -281,34 +283,44 @@ class SupervisorTests(Base):
         orig = inst_mod.check_token
         inst_mod.check_token = fake_check
         tok = lambda bid: f"{bid}:" + "M" * 35  # noqa: E731
+        data = self.cfg.instances_dir / str(iid)
         task = asyncio.create_task(sup.run())
 
         async def env_line(expected):
             return await self._wait(lambda: asyncio.sleep(0, any(line.endswith(expected) for line in sup.logs(iid)
                                                                   if " env " in line)))
         try:
+            # пробный период - зеркала нельзя
+            await self.db.run("UPDATE instances SET trial = 1 WHERE id = ?", iid)
+            with self.assertRaises(InstanceError):
+                await instances.add_mirror(10, iid, tok(222222))
+            await self.db.run("UPDATE instances SET trial = 0 WHERE id = ?", iid)
             await instances.add_mirror(10, iid, tok(222222))
             with self.assertRaises(InstanceError):
                 await instances.add_mirror(10, iid, tok(222222))  # уже зеркало
             with self.assertRaises(InstanceError):
                 await instances.add_mirror(10, iid, tok(123456))  # это основной
+            # без перезапуска: токен в файле, бот подхватит сам
+            self.assertEqual(json.loads((data / "mirror_tokens.json").read_text())["tokens"], [tok(222222)])
+            platform = json.loads((data / "platform.json").read_text())
+            self.assertTrue(platform["paid"])
+            self.assertEqual(platform["bot"]["username"], "main_bot")
+            await sup.restart(iid)
             self.assertTrue(await env_line("env 222222 - - 123456"), sup.logs(iid))
-            # Telegram снёс основного: бот работает на зеркале
+            # Telegram снёс основного: вместо модуля - «ожидайте» на зеркалах
             await instances.on_event(iid, {"event": "bot_bad", "bot_id": 123456})
             self.assertEqual(await self.db.value("SELECT token_bad FROM instances WHERE id = ?", iid), 1)
             self.assertIn("Зеркала работают дальше: @mirror_a", sent[-1])
-            self.assertTrue(await env_line("env - 1 - 222222"), sup.logs(iid))
-            self.assertTrue(await self._wait(lambda: self.db.value(
-                "SELECT status = 'running' AND status_note LIKE '%зеркала%' FROM instances WHERE id = ?", iid)))
-            # «ready» от зеркала не переименовывает основного
+            self.assertTrue(await self._wait(lambda: asyncio.sleep(0, sup.procs[iid].entry == "baksi_waiting")))
             before = await self.db.value("SELECT bot_username FROM instances WHERE id = ?", iid)
             await instances.on_event(iid, {"event": "ready", "username": "mirror_a", "main_down": True})
             self.assertEqual(await self.db.value("SELECT bot_username FROM instances WHERE id = ?", iid), before)
-            # вставили токен нового основного: людям зеркал уйдёт уведомление, группа не сброшена
+            # вставили токен нового основного: модуль снова, людям зеркал уйдёт новая ссылка, группа не сброшена
             await instances.set_token(10, iid, tok(333333))
             self.assertEqual(await self.db.value("SELECT announce FROM instances WHERE id = ?", iid), "new_bot")
             self.assertEqual(json.loads(await self.db.value("SELECT state FROM instances WHERE id = ?", iid))["chat_id"], -100)
             self.assertTrue(await env_line("env 222222 - new_bot 333333"), sup.logs(iid))
+            self.assertEqual(sup.procs[iid].entry, "bot")
             await instances.on_event(iid, {"event": "announced", "username": "new_bot", "sent": 5})
             self.assertEqual(await self.db.value("SELECT announce FROM instances WHERE id = ?", iid), "")
             self.assertIn("доставлено 5", sent[-1])
@@ -316,14 +328,26 @@ class SupervisorTests(Base):
             await instances.on_event(iid, {"event": "bot_bad", "bot_id": 222222})
             self.assertEqual(await self.db.value("SELECT bad FROM mirrors WHERE bot_id = 222222"), 1)
             self.assertTrue(await env_line("env - - - 333333"), sup.logs(iid))
-            # новое зеркало и «сделать основным»: прежний основной становится зеркалом
+            # «сделать основным»: прежний основной становится зеркалом
             await instances.add_mirror(10, iid, tok(444444))
             mid = await self.db.value("SELECT id FROM mirrors WHERE bot_id = 444444")
             await instances.promote_mirror(10, iid, mid)
             self.assertEqual(await self.db.value("SELECT bot_id FROM instances WHERE id = ?", iid), 444444)
-            self.assertEqual(await self.db.value("SELECT COUNT(*) FROM mirrors WHERE bot_id = 333333 AND bad = 0"), 1)
-            # прежний основной жив и остаётся зеркалом: его людям рассылать «переезд» незачем
             self.assertTrue(await env_line("env 333333 - - 444444"), sup.logs(iid))
+            # личное зеркало человека из бота
+            await instances.on_event(iid, {"event": "mirror_request", "user_id": 777})
+            self.assertEqual((await self.db.get_setting("qb:777"))["kind"], "people")
+            await instances.add_mirror(None, iid, tok(555555), created_by=777)
+            platform = json.loads((data / "platform.json").read_text())
+            self.assertEqual(platform["user_mirrors"], {"777": "people_bot"})
+            with self.assertRaises(InstanceError):
+                await instances.add_mirror(None, iid, tok(666666), created_by=777)  # одно на человека
+            pid = await self.db.value("SELECT id FROM mirrors WHERE bot_id = 555555")
+            with self.assertRaises(InstanceError):
+                await instances.promote_mirror(10, iid, pid)  # бот человека основным не делаем
+            await instances.set_people_mirrors(10, iid, False)
+            with self.assertRaises(InstanceError):
+                await instances.add_mirror(None, iid, tok(666666), created_by=888)
         finally:
             inst_mod.check_token = orig
             await sup.shutdown()

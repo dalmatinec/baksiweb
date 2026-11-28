@@ -454,9 +454,20 @@ def create_web(app: App) -> FastAPI:
         data = app.instances.view(await own(instance_id, user), with_logs=app.is_owner(user["id"]))
         if not app.is_owner(user["id"]):
             data.pop("runtime", None)  # техническое: память, pid - только администрации
+        all_m = await app.instances.mirrors(instance_id)
         data["mirrors"] = [{"id": m["id"], "username": m["username"], "bad": bool(m["bad"])}
-                           for m in await app.instances.mirrors(instance_id)]
+                           for m in all_m if not m["created_by"]]
+        data["people_mirrors"] = {"on": bool(data["settings"].get("user_mirrors", True)),
+                                  "count": sum(1 for m in all_m if m["created_by"] and not m["bad"])}
+        inst = await own(instance_id, user)
+        data["paid"] = app.sup.is_paid(inst)
         return data
+
+    @web.post("/api/bots/{instance_id}/people-mirrors")
+    async def people_mirrors(instance_id: int, body: dict = Body(...), user=Depends(current_user)):
+        inst = await own(instance_id, user)
+        await app.instances.set_people_mirrors(None, inst["id"], bool(body.get("on")))
+        return {"ok": True}
 
     @web.post("/api/bots/{instance_id}/quickbot")
     async def quick_bot(request: Request, instance_id: int, body: dict = Body(...), user=Depends(current_user)):

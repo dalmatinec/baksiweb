@@ -51,9 +51,20 @@ class QuickBot:
 
     def note_me(self, me: Any) -> None:
         enabled = bool(getattr(me, "can_manage_bots", False))
-        if enabled != self.enabled:
+        changed = enabled != self.enabled
+        if changed:
             log.info("Создание ботов в один клик: %s", "включено" if enabled else "выключено в @BotFather")
         self.enabled = enabled
+        sup = getattr(self.app, "sup", None)
+        if sup is not None:
+            extra = {"hub": self.app.hub_username, "quick": enabled}
+            if sup.platform_extra != extra:
+                sup.platform_extra = extra
+                import asyncio
+                try:  # боты узнают, можно ли людям создавать зеркала (/mirror)
+                    asyncio.get_running_loop().create_task(sup.refresh_platform_files("*"))
+                except RuntimeError:
+                    pass
 
     # --- что предложить -----------------------------------------------------------
     async def suggestion(self, instance: Any, kind: str) -> tuple[str, str]:
@@ -78,9 +89,8 @@ class QuickBot:
         if kind not in KINDS:
             raise ValueError("kind")
         inst = await self.app.instances.get(instance_id, None if owner else user_id)
-        if kind == "mirror" and not inst["token_enc"]:
-            from .instances import InstanceError
-            raise InstanceError("Сначала подключите основного бота")
+        if kind == "mirror":
+            await self.app.instances.check_mirrors_allowed(inst)
         name, username = await self.suggestion(inst, kind)
         await self.app.db.set_setting(f"qb:{user_id}", {"iid": instance_id, "kind": kind, "at": int(time.time())})
         out = {"name": name, "username": username, "url": self.link(name, username), "prepared_id": None}
@@ -121,6 +131,9 @@ class QuickBot:
             await db.set_setting(f"qbo:{user_id}", orphans + [bot_user.id])  # подключить можно только своего
             return "orphan", bot_user, None
         await db.set_setting(f"qb:{user_id}", None)
+        if p["kind"] == "people":  # человек из бота создал себе личное зеркало
+            info = await self.app.instances.add_mirror(None, p["iid"], token, created_by=user_id)
+            return "people", info, p["iid"]
         info = await self.attach_token(user_id, p["iid"], p["kind"], token)
         return "attached", info, p["iid"]
 

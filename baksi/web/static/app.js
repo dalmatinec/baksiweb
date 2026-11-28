@@ -968,7 +968,8 @@ function mirrorsPanel(b) {
   };
   return h("div", { class: "panel" },
     h("h2", {}, "Зеркала"),
-    h("p", { class: "muted" }, "Зеркало — ещё один бот с тем же меню, настройками и базой людей. Если Telegram снесёт основного, зеркала продолжат работать. Когда вы вставите токен нового основного, людям зеркал придёт сообщение с его адресом."),
+    h("p", { class: "muted" }, "Зеркало — ещё один бот с тем же меню, настройками и базой людей, работает в том же процессе, что и основной. Если Telegram снесёт основного, зеркала попросят людей подождать, а когда вы вставите токен нового, всем придёт новая ссылка."),
+    !b.paid ? h("div", { class: "alert warn" }, "Зеркала доступны после оплаты основного бота.") : null,
     mirrors.length ? h("ul", { class: "mirror-list" }, mirrors.map((m) => h("li", {},
       h("span", { class: "dot " + (m.bad ? "bad" : "ok"), "aria-hidden": "true" }),
       h("div", { class: "grow" }, h("a", { href: `https://t.me/${m.username}`, target: "_blank", rel: "noopener" }, "@" + m.username),
@@ -981,7 +982,20 @@ function mirrorsPanel(b) {
       const r = await act(addBtn, () => api("POST", `/api/bots/${id}/mirrors`, { token: input.value.trim() }));
       if (r) { toast(`Зеркало @${r.username} подключено`); setTimeout(route, 900); }
     } }, h("div", { style: "display:flex;gap:8px" }, input, addBtn),
-      h("p", { class: "hint" }, "Создайте отдельного бота в @BotFather и вставьте его токен. Если бот работает в группе или канале, добавьте туда и зеркало админом.")));
+      h("p", { class: "hint" }, "Создайте отдельного бота в @BotFather и вставьте его токен. Если бот работает в группе или канале, добавьте туда и зеркало админом.")),
+    peopleMirrors(b));
+}
+
+function peopleMirrors(b) {
+  const pm = b.people_mirrors || { on: true, count: 0 };
+  const inp = h("input", { type: "checkbox", onchange: (e) => act(null, () => api("POST", `/api/bots/${b.id}/people-mirrors`, { on: e.target.checked }),
+    e.target.checked ? "Люди смогут создавать зеркала" : "Создание зеркал людьми выключено") });
+  inp.checked = pm.on;
+  return h("div", { class: "people-mirrors" },
+    h("label", { style: "display:flex;gap:14px;align-items:center;justify-content:space-between" },
+      h("span", {}, h("b", {}, "Зеркала от людей"), h("span", { class: "hint", style: "display:block" }, `Создано: ${pm.count}`)),
+      h("span", { class: "switch" }, inp, h("span", {}))),
+    h("p", { class: "hint" }, "Любой человек в боте командой /mirror в 1 клик создаёт себе личное зеркало. Если основного заблокируют, у каждого останется свой вход."));
 }
 
 // ---------- кошелёк и рефералы ----------

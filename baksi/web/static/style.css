@@ -606,3 +606,5 @@ table.t tr:last-child td { border-bottom: 0; }
 .mirror-list .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--accent); }
 .mirror-list .dot.bad { background: #e5786d; }
 @media (max-width: 520px) { .mirror-list li { flex-wrap: wrap; } .mirror-list .grow { flex: 1 1 60%; } }
+.people-mirrors { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line, rgba(255,255,255,.08)); display: grid; gap: 8px; }
+.people-mirrors b { font-weight: 600; }

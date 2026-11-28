@@ -338,7 +338,7 @@ class PeopleMirrors(unittest.IsolatedAsyncioTestCase):
         self.assertIn("name=Shop", url)
         self.assertIn('"mirror_request"', out.getvalue())
         self.set_platform(paid=False)
-        self.assertIn("оплатит", self.hub._mirror_reply(501)[0])
+        self.assertIn("скоро появятся", self.hub._mirror_reply(501)[0])
         self.set_platform(paid=True, settings={"user_mirrors": False})
         self.assertIn("выключил", self.hub._mirror_reply(501)[0])
         self.set_platform(settings={}, user_mirrors={"501": "people_bot"})

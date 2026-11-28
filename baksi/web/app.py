@@ -244,7 +244,8 @@ def create_web(app: App) -> FastAPI:
     # --- публичное ------------------------------------------------------------
     @web.get("/api/config")
     async def config():
-        return {"brand": app.cfg.brand, "hub": app.hub_username, "notice": await site_notice(app), "payments": {"cryptobot": app.pay.enabled, "usdt": app.usdt.nets if app.usdt else [],
+        return {"brand": app.cfg.brand, "hub": app.hub_username, "notice": await site_notice(app),
+                "quick_bot": bool(app.quick and app.quick.enabled), "payments": {"cryptobot": app.pay.enabled, "usdt": app.usdt.nets if app.usdt else [],
                                  "direct": app.usdt.methods if app.usdt else []},
                 "support_url": await app.db.get_setting("support_url", ""),
                 "widget": bool(await app.db.get_setting("login_widget", app.cfg.secure_cookies)) and bool(app.hub_username),
@@ -456,6 +457,20 @@ def create_web(app: App) -> FastAPI:
         data["mirrors"] = [{"id": m["id"], "username": m["username"], "bad": bool(m["bad"])}
                            for m in await app.instances.mirrors(instance_id)]
         return data
+
+    @web.post("/api/bots/{instance_id}/quickbot")
+    async def quick_bot(request: Request, instance_id: int, body: dict = Body(...), user=Depends(current_user)):
+        """Бот в один клик: ссылка на окно создания в Telegram (и кнопка для мини-приложения)."""
+        limiter.check(client_ip(request), "token", 15, 60)
+        if not (app.quick and app.quick.enabled):
+            raise HTTPException(400, "Создание в один клик сейчас недоступно, вставьте токен из @BotFather")
+        await own(instance_id, user)
+        kind = "mirror" if body.get("kind") == "mirror" else "main"
+        try:
+            return await app.quick.start(user["id"], instance_id, kind, owner=app.is_owner(user["id"]),
+                                         mini_app=bool(body.get("mini_app")))
+        except InstanceError as exc:
+            raise bad(exc)
 
     @web.post("/api/bots/{instance_id}/mirrors")
     async def mirror_add(request: Request, instance_id: int, body: dict = Body(...), user=Depends(current_user)):

@@ -50,6 +50,10 @@ async def ops_view(app: App) -> tuple[str, object]:
                      "<code>HUB_BOT_TOKEN_RESERVE=...</code>, затем перезапустите платформу.")
     if app.hub_mode == "custom":
         lines.append("Главный бот сменён в админке (не из .env).")
+    quick = bool(app.quick and app.quick.enabled)
+    lines += ["", "⚡️ <b>Боты в один клик</b>: " + ("включено - клиенты создают ботов кнопкой, без @BotFather и токенов."
+              if quick else "выключено. Включите у хаб-бота режим управления ботами: @BotFather → «Open» (приложение) → "
+              f"@{h.esc(app.hub_username)} → Settings → Bot Management (Manage Bots). Платформа заметит за минуту.")]
     lines += ["", "🖥 <b>Переезд на другой сервер</b>: последний бэкап из канала → новый сервер → "
               "<code>bash deploy/restore.sh</code> → сменить IP у домена. Подробно: docs/MIGRATION.md."]
     rows = [[b("📡 Канал для бэкапов" if not chat else "📡 Сменить канал бэкапов", "ops:ch", style=None if chat else "primary")],

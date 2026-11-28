@@ -16,7 +16,8 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import (CallbackQuery, InlineKeyboardMarkup, ManagedBotUpdated, Message, ReplyKeyboardMarkup,
+                           ReplyKeyboardRemove)
 
 from ..app import App
 from ..billing import BillingError, InsufficientFunds, money, parse_money
@@ -348,21 +349,33 @@ async def bot_card(target: Message | CallbackQuery, app: App, instance_id: int, 
         lines.append(f"🔄 Автопродление: {'вкл' if v['auto_renew'] else 'выкл'}"
                      + (f" ({esc(v['plan_label'])})" if v["plan_label"] else ""))
     rows: list[list] = []
+    quick = bool(app.quick and app.quick.enabled)
     if not v["has_token"]:
-        lines += ["", "<b>Подключите бота</b>",
-                  "1. Откройте @BotFather → /newbot, придумайте имя и юзернейм.",
-                  "2. Скопируйте токен и отправьте сюда кнопкой ниже."]
-        rows.append([b("🔑 Вставить токен", f"tok:{instance_id}", style="success")])
+        if quick:
+            lines += ["", "<b>Подключите бота</b>",
+                      "Нажмите «⚡️ Создать бота»: Telegram сам создаст его, имя и адрес уже придуманы. "
+                      "Или вставьте токен своего бота из @BotFather."]
+            rows.append([b("⚡️ Создать бота в 1 клик", f"qb:{instance_id}:main", style="success")])
+            rows.append([b("🔑 Вставить токен", f"tok:{instance_id}")])
+        else:
+            lines += ["", "<b>Подключите бота</b>",
+                      "1. Откройте @BotFather → /newbot, придумайте имя и юзернейм.",
+                      "2. Скопируйте токен и отправьте сюда кнопкой ниже."]
+            rows.append([b("🔑 Вставить токен", f"tok:{instance_id}", style="success")])
     elif v["status"] == "token_invalid":
-        lines += ["", "Telegram отклонил токен. Данные сохранены: просто вставьте новый токен."]
-        rows.append([b("🔑 Вставить новый токен", f"tok:{instance_id}", style="danger")])
+        lines += ["", "Telegram отклонил токен. Данные сохранены: создайте нового бота или вставьте новый токен."]
+        if quick:
+            rows.append([b("⚡️ Новый бот в 1 клик", f"qb:{instance_id}:main", style="success")])
+        rows.append([b("🔑 Вставить новый токен", f"tok:{instance_id}", style=None if quick else "danger")])
     mirrors = await app.instances.mirrors(instance_id) if v["has_token"] else []
     live = [m for m in mirrors if not m["bad"]]
     if v["token_bad"] and live:
         lines += ["", f"⚠️ <b>Основного бота снесли.</b> Работают зеркала: "
                       f"{', '.join('@' + esc(m['username']) for m in live)}.",
                   "Вставьте токен нового бота или сделайте основным зеркало: людям зеркал придёт сообщение."]
-        rows.append([b("🔑 Вставить новый токен", f"tok:{instance_id}", style="danger")])
+        if quick:
+            rows.append([b("⚡️ Новый основной в 1 клик", f"qb:{instance_id}:main", style="success")])
+        rows.append([b("🔑 Вставить новый токен", f"tok:{instance_id}", style=None if quick else "danger")])
     elif live:
         lines.append(f"🪞 Зеркала: {', '.join('@' + esc(m['username']) for m in live)}")
     if v["bot_changed"]:
@@ -552,7 +565,11 @@ async def mirrors_screen(target: Message | CallbackQuery, app: App, iid: int, no
         rows.append([b(f"⭐ Основным: @{m['username']}", f"mirp:{iid}:{m['id']}") if not m["bad"] else
                      b(f"@{m['username']}", "noop"),
                      b("🗑", f"mird:{iid}:{m['id']}", style="danger")])
-    rows.append([b("➕ Добавить зеркало", f"mira:{iid}", style="success")])
+    if app.quick and app.quick.enabled:
+        rows.append([b("⚡️ Зеркало в 1 клик", f"qb:{iid}:mirror", style="success")])
+        rows.append([b("🔑 Зеркало по токену", f"mira:{iid}")])
+    else:
+        rows.append([b("➕ Добавить зеркало", f"mira:{iid}", style="success")])
     rows.append([b("⬅️ К боту", f"bot:{iid}")])
     await render(target, "\n".join(lines), kb(*rows))
 
@@ -621,6 +638,91 @@ async def mirror_promote(call: CallbackQuery, app: App) -> None:
         await call.message.answer(f"❌ {esc(exc)}")
         return
     await mirrors_screen(call, app, int(iid), f"⭐ Основной бот теперь @{esc(info.username)}.")
+
+
+# --- бот в один клик -------------------------------------------------------------
+QUICK_TEXT = "⚡️ Создать бота"
+
+
+@router.callback_query(F.data.startswith("qb:"))
+async def quick_start(call: CallbackQuery, app: App) -> None:
+    _, iid, kind = call.data.split(":")
+    if not (app.quick and app.quick.enabled):
+        await call.answer("Сейчас недоступно, вставьте токен из @BotFather", show_alert=True)
+        return
+    try:
+        r = await app.quick.start(call.from_user.id, int(iid), kind, owner=app.is_owner(call.from_user.id))
+    except InstanceError as exc:
+        await call.answer(str(exc), show_alert=True)
+        return
+    what = "зеркало" if kind == "mirror" else "бота"
+    await call.message.answer(
+        f"Нажмите кнопку <b>{QUICK_TEXT}</b> внизу. Telegram откроет окно, где уже всё заполнено:\n"
+        f"имя: <b>{esc(r['name'])}</b>\nадрес: <b>@{esc(r['username'])}</b>\n\n"
+        f"Можно поменять или сразу нажать «Создать». Как только Telegram создаст {what}, я подключу его сам.",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[app.quick.button(r["name"], r["username"], QUICK_TEXT)]],
+                                         resize_keyboard=True, one_time_keyboard=True))
+    await call.answer()
+
+
+@router.message(F.text == QUICK_TEXT)
+async def quick_old_client(message: Message, app: App) -> None:
+    """Старый Telegram не знает такой кнопки и присылает её текстом: даём ссылку на то же окно."""
+    p = await app.quick.pending(message.from_user.id) if app.quick else None
+    if not p:
+        await message.answer("Откройте «Мои боты» и нажмите «⚡️ Создать бота» ещё раз.", reply_markup=ReplyKeyboardRemove())
+        return
+    inst = await app.instances.get(p["iid"])
+    name, username = await app.quick.suggestion(inst, p["kind"])
+    await message.answer("Ваш Telegram не показал окно создания. Обновите приложение или откройте ссылку:",
+                         reply_markup=kb([b("⚡️ Создать бота", url=app.quick.link(name, username))]))
+
+
+@router.managed_bot()
+async def quick_created(update: ManagedBotUpdated, app: App, bot: Bot) -> None:
+    uid = update.user.id
+    if not app.quick:
+        return
+    try:
+        status, info, iid = await app.quick.on_managed(uid, update.bot_user)
+    except InstanceError as exc:
+        await bot.send_message(uid, f"❌ Бот @{esc(update.bot_user.username)} создан, но не подключился: {esc(exc)}",
+                               reply_markup=ReplyKeyboardRemove())
+        return
+    if status == "refreshed":
+        return  # сменили токен в @BotFather: подхватили молча
+    if status == "attached":
+        await bot.send_message(uid, f"✅ Бот @{esc(info.username)} создан и подключён, запускается.",
+                               reply_markup=ReplyKeyboardRemove())
+        await bot.send_message(uid, "Настройки и статус - в карточке бота.",
+                               reply_markup=kb([b("🤖 Открыть карточку", f"bot:{iid}", style="primary"),
+                                                b("↗️ Открыть бота", url=f"https://t.me/{info.username}")]))
+        return
+    # не знаем, куда подключать: предлагаем копии этого человека
+    own = await app.db.all("SELECT * FROM instances WHERE user_id = ? AND deleted_at IS NULL ORDER BY id DESC", uid)
+    rows = []
+    for inst in own[:8]:
+        module = app.catalog.get(inst["product"])
+        title = module.title if module else inst["product"]
+        if not inst["token_enc"] or inst["token_bad"]:
+            rows.append([b(f"Подключить к «{title}»", f"qbu:{update.bot_user.id}:{inst['id']}:main")])
+        elif inst["bot_username"]:
+            rows.append([b(f"Зеркало для @{inst['bot_username']}", f"qbu:{update.bot_user.id}:{inst['id']}:mirror")])
+    await bot.send_message(uid, f"✅ Бот @{esc(update.bot_user.username)} создан. Куда его подключить?" if rows else
+                           f"✅ Бот @{esc(update.bot_user.username)} создан. Купите бота в каталоге, и я подключу его.",
+                           reply_markup=kb(*rows) if rows else ReplyKeyboardRemove())
+
+
+@router.callback_query(F.data.startswith("qbu:"))
+async def quick_use(call: CallbackQuery, app: App, state: FSMContext) -> None:
+    _, bot_id, iid, kind = call.data.split(":")
+    try:
+        info = await app.quick.attach(call.from_user.id, int(bot_id), int(iid), kind)
+    except InstanceError as exc:
+        await call.answer(str(exc), show_alert=True)
+        return
+    await call.answer(f"@{info.username} подключён")
+    await bot_card(call, app, int(iid), state)
 
 
 # --- кошелёк --------------------------------------------------------------------

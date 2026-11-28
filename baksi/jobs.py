@@ -182,8 +182,10 @@ async def tg_watch_loop(app: App) -> None:
         await asyncio.sleep(TG_PROBE_EVERY)
         try:
             started = time.monotonic()
-            await app.bot.get_me(request_timeout=10)
+            me = await app.bot.get_me(request_timeout=10)
             took = time.monotonic() - started
+            if getattr(app, "quick", None):
+                app.quick.note_me(me)  # режим «бот в один клик» включили/выключили в @BotFather
             if took > 5:
                 log.warning("Telegram отвечает медленно: %.1f с", took)
         except asyncio.CancelledError:

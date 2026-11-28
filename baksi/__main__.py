@@ -90,6 +90,9 @@ async def run(cfg: Config) -> None:
         raise SystemExit("Telegram отклоняет токен хаб-бота, а запасного нет (HUB_BOT_TOKEN_RESERVE)")
     app.hub_username = me.username or ""
     app.instances.hub_bot_id = me.id
+    from .quickbot import QuickBot
+    app.quick = QuickBot(app)
+    app.quick.note_me(me)
     log.info("%s: хаб-бот @%s, модулей: %s (%s)", cfg.brand, me.username, len(app.catalog.modules),
              ", ".join(app.catalog.modules))
 

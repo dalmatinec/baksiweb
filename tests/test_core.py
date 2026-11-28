@@ -329,6 +329,73 @@ class SupervisorTests(Base):
             await sup.shutdown()
             task.cancel()
 
+    async def test_quick_bot(self):
+        """Бот в один клик: Telegram создал бота - платформа берёт токен и подключает по намерению клиента."""
+        import baksi.instances as inst_mod
+        from types import SimpleNamespace
+        from aiogram.methods import GetManagedBotToken
+        from baksi.instances import InstanceError
+        from baksi.quickbot import QuickBot, suggest_username
+        from baksi.tg import BotInfo
+
+        class N:
+            def send(self, *a, **k):
+                pass
+
+            def owners(self, *a, **k):
+                pass
+        sup = Supervisor(self.cfg, self.db, self.catalog, self.vault)
+        instances = inst_mod.Instances(self.cfg, self.db, self.catalog, self.vault, sup, N())
+        names = {"700001": "quick_a_bot", "700002": "quick_b_bot", "700003": "orphan_bot"}
+
+        async def fake_check(token, proxy=""):
+            bid = token.split(":")[0]
+            return BotInfo(id=int(bid), username=names[bid], name="Q")
+
+        async def hub_bot(method):
+            assert isinstance(method, GetManagedBotToken)
+            return f"{method.user_id}:" + "Q" * 35
+        app = SimpleNamespace(db=self.db, vault=self.vault, catalog=self.catalog, instances=instances, sup=sup,
+                              bot=hub_bot, hub_username="hub_bot", is_owner=lambda uid: uid == 1)
+        quick = QuickBot(app)
+        quick.note_me(SimpleNamespace(can_manage_bots=True))
+        self.assertTrue(quick.enabled)
+        for _ in range(50):
+            u = suggest_username("Shop.Main_bot")
+            self.assertRegex(u, r"^[a-z][a-z0-9_]{3,27}bot$")
+            self.assertLessEqual(len(u), 32)
+        orig = inst_mod.check_token
+        inst_mod.check_token = fake_check
+        try:
+            iid = await self._instance("good")
+            await self.db.run("UPDATE instances SET token_enc = NULL WHERE id = ?", iid)
+            with self.assertRaises(InstanceError):
+                await quick.start(10, iid, "mirror")  # зеркало без основного
+            r = await quick.start(10, iid, "main")
+            self.assertTrue(r["url"].startswith("https://t.me/newbot/hub_bot/"))
+            status, info, got = await quick.on_managed(10, SimpleNamespace(id=700001, username="quick_a_bot"))
+            self.assertEqual((status, info.username, got), ("attached", "quick_a_bot", iid))
+            self.assertEqual(await self.db.value("SELECT bot_id FROM instances WHERE id = ?", iid), 700001)
+            # зеркало в один клик: похожий адрес, то же имя
+            r = await quick.start(10, iid, "mirror")
+            self.assertTrue(r["username"].startswith("quick_a_"))
+            status, info, _ = await quick.on_managed(10, SimpleNamespace(id=700002, username="quick_b_bot"))
+            self.assertEqual(status, "attached")
+            self.assertEqual(await self.db.value("SELECT COUNT(*) FROM mirrors WHERE instance_id = ?", iid), 1)
+            # смена токена у уже подключённого - подхватываем
+            status, *_ = await quick.on_managed(10, SimpleNamespace(id=700001, username="quick_a_bot"))
+            self.assertEqual(status, "refreshed")
+            # без намерения - сироту можно подключить только своему создателю
+            status, *_ = await quick.on_managed(10, SimpleNamespace(id=700003, username="orphan_bot"))
+            self.assertEqual(status, "orphan")
+            with self.assertRaises(InstanceError):
+                await quick.attach(99, 700003, iid, "mirror")
+            info = await quick.attach(10, 700003, iid, "mirror")
+            self.assertEqual(info.username, "orphan_bot")
+        finally:
+            inst_mod.check_token = orig
+            await sup.shutdown()
+
     async def test_crash_backoff(self):
         sup = Supervisor(self.cfg, self.db, self.catalog, self.vault)
         iid = await self._instance("crash")

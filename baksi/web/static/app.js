@@ -833,13 +833,16 @@ async function pageBot(id) {
   };
 
   const alerts = [];
-  if (!b.has_token) alerts.push(h("div", { class: "panel", style: "display:grid;gap:12px;border:2px solid var(--accent)" }, h("h2", { style: "margin:0" }, "Подключите своего бота"), tokenForm()));
+  const quick = S.cfg.quick_bot ? quickBotButton(id, "main", b.has_token ? "Новый бот в 1 клик" : "Создать бота в 1 клик") : null;
+  if (!b.has_token) alerts.push(h("div", { class: "panel", style: "display:grid;gap:12px;border:2px solid var(--accent)" }, h("h2", { style: "margin:0" }, "Подключите своего бота"),
+    quick ? [h("p", { class: "muted" }, "Telegram сам создаст бота: имя и адрес уже придуманы, останется нажать «Создать»."), quick,
+      h("details", {}, h("summary", { style: "cursor:pointer;color:var(--ink-2)" }, "У меня уже есть токен"), h("div", { style: "margin-top:12px" }, tokenForm()))] : tokenForm()));
   if (b.bot_changed) alerts.push(h("div", { class: "alert warn" }, h("b", {}, `Подключён новый бот вместо @${b.bot_changed.old || "старого"}`),
     h("span", { style: "white-space:pre-line" }, b.bot_changed.hint || "Добавьте нового бота во все группы и каналы, где работал старый.")));
   const liveMirrors = (b.mirrors || []).filter((m) => !m.bad);
   if (b.token_bad && liveMirrors.length) alerts.push(h("div", { class: "alert bad" }, h("b", {}, "Основного бота снесли, работают зеркала"),
-    `Сейчас бот отвечает через ${liveMirrors.map((m) => "@" + m.username).join(", ")}. Вставьте токен нового бота или сделайте основным зеркало ниже: людям зеркал придёт сообщение с новым адресом.`, tokenForm()));
-  if (b.status === "token_invalid") alerts.push(h("div", { class: "alert bad" }, h("b", {}, "Telegram отклонил токен"), "Бота удалили или сбросили токен в @BotFather. Данные и настройки сохранены: вставьте новый токен.", tokenForm()));
+    `Сейчас бот отвечает через ${liveMirrors.map((m) => "@" + m.username).join(", ")}. Вставьте токен нового бота или сделайте основным зеркало ниже: людям зеркал придёт сообщение с новым адресом.`, quick, tokenForm()));
+  if (b.status === "token_invalid") alerts.push(h("div", { class: "alert bad" }, h("b", {}, "Telegram отклонил токен"), "Бота удалили или сбросили токен в @BotFather. Данные и настройки сохранены: создайте нового бота или вставьте новый токен.", quick, tokenForm()));
   if (b.status === "expired") alerts.push(h("div", { class: "alert bad" }, h("b", {}, "Подписка закончилась"), `Бот остановлен, данные хранятся ещё некоторое время.`, h("a", { class: "btn primary", href: `#/renew/${b.product}/${b.id}` }, "Продлить")));
   if (b.status === "crashed") alerts.push(h("div", { class: "alert bad" }, h("b", {}, "Бот несколько раз упал при запуске"), b.status_note || "Мы уже получили уведомление. Попробуйте перезапустить или посмотрите события ниже."));
   if (b.needs_bind && b.has_token && !b.group) alerts.push(h("div", { class: "alert warn" }, h("b", {}, "Привяжите группу"), b.bind_hint || "Добавьте бота в группу и отправьте туда команду:",
@@ -931,9 +934,25 @@ async function pageBot(id) {
     if (document.hidden || document.activeElement && ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
     try {
       const fresh = await api("GET", `/api/bots/${id}`);
-      if (fresh.status !== b.status || !!fresh.group !== !!b.group || fresh.has_token !== b.has_token) route();
+      if (fresh.status !== b.status || !!fresh.group !== !!b.group || fresh.has_token !== b.has_token
+        || fresh.bot_username !== b.bot_username || (fresh.mirrors || []).length !== (b.mirrors || []).length) route();
     } catch (e) { /* молча */ }
   }, 5000);
+}
+
+// Бот в один клик: Telegram показывает своё окно создания с готовыми именем и адресом.
+// В мини-приложении - прямо поверх кабинета (requestChat), на сайте - по ссылке в Telegram.
+function quickBotButton(id, kind, label) {
+  const btn = h("button", { class: "btn primary wide", type: "button", onclick: async () => {
+    const r = await act(btn, () => api("POST", `/api/bots/${id}/quickbot`, { kind, mini_app: !!TG }));
+    if (!r) return;
+    if (TG && r.prepared_id && typeof TG.requestChat === "function") {
+      try { TG.requestChat(r.prepared_id, (ok) => { if (ok) toast("Бот создан, подключаю…"); }); return; } catch (e) { /* старая версия */ }
+    }
+    if (TG && TG.openTelegramLink) TG.openTelegramLink(r.url); else window.open(r.url, "_blank", "noopener");
+    toast("Нажмите «Создать» в окне Telegram — бот подключится сам");
+  } }, "⚡️ " + label);
+  return btn;
 }
 
 function mirrorsPanel(b) {
@@ -956,6 +975,7 @@ function mirrorsPanel(b) {
         h("span", {}, m.bad ? "Снесён Telegram" : "Работает")),
       m.bad ? null : h("button", { class: "btn small", type: "button", onclick: (e) => action(e, m, "main") }, "Сделать основным"),
       h("button", { class: "btn small ghost", type: "button", "aria-label": `Удалить @${m.username}`, onclick: (e) => action(e, m, "delete") }, "Удалить")))) : null,
+    S.cfg.quick_bot ? h("div", { style: "margin-top:12px" }, quickBotButton(id, "mirror", "Создать зеркало в 1 клик")) : null,
     h("form", { style: "display:grid;gap:8px;margin-top:12px", onsubmit: async (e) => {
       e.preventDefault();
       const r = await act(addBtn, () => api("POST", `/api/bots/${id}/mirrors`, { token: input.value.trim() }));

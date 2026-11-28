@@ -86,11 +86,18 @@ async def main() -> None:
     except ImportError:
         baksi_kit = None
     session = baksi_kit.session() if baksi_kit else None
-    bot = Bot(config.bot_token, session=session,
-              default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
+    default = DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True)
+    if baksi_kit:
+        import baksi_mirrors  # зеркала: несколько токенов - один бот с общей базой
+        bots = baksi_mirrors.create(config.bot_token, session=session, default=default)
+    else:
+        bots = [Bot(config.bot_token, session=session, default=default)]
+    bot = bots[0]
     app, dp, guard = await setup(config, bot)
     captcha = None
+    mirrors = None
     if baksi_kit:
+        mirrors = await baksi_mirrors.setup(dp, bots)
         from baksi_captcha import Captcha
         # админы и те, кто уже пользовался ботом, проверку не проходят
         captcha = await Captcha(back="a:prot", exempt=lambda uid: bool(app.perms(uid)) or uid in app.known_users,
@@ -122,9 +129,12 @@ async def main() -> None:
     await app.log_event(f"🟢 Бот @{app.bot_username} запущен. Кнопок: {len(app.store.menu)}, "
                         f"пользователей: {len(app.known_users)}.")
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        await dp.start_polling(*(mirrors.polling_bots() if mirrors else bots),
+                               allowed_updates=dp.resolve_used_update_types())
     finally:
         await app.log_event(f"🔴 Бот @{app.bot_username} остановлен.")
+        if mirrors:
+            await mirrors.close()
         logging.getLogger().removeHandler(tg_log)
         for t in tasks:
             t.cancel()

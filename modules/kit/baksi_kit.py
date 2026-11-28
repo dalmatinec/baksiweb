@@ -187,8 +187,9 @@ def bind_router(on_bound: Callable[[int, str], Awaitable[None]] | None = None,
 async def ready(bot) -> None:
     """Вызвать после запуска: платформа узнает юзернейм и отметит, что бот работает."""
     me = await bot.get_me()
+    extra = {"main_down": True} if os.environ.get("BAKSI_MAIN_DOWN") == "1" else {}  # работают одни зеркала
     emit("ready", bot_id=me.id, username=me.username or "", name=me.first_name or "",
-         chat_id=bound_chat_id())
+         chat_id=bound_chat_id(), **extra)
 
 
 # --- оформление от владельца платформы -----------------------------------------

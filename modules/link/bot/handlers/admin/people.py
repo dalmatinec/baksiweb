@@ -10,6 +10,12 @@ from ...store import now
 from ...ui import button, grid, markup, paginate
 from .core import PERMS, Ctx, InputError, Rows, ViewResult, action, b, back_btn, fmt_date, on_input, view
 
+try:  # зеркала: черновик рассылки нужен и тем ботам, которые не видят чат админа
+    from baksi_mirrors import keep as _keep
+except ImportError:
+    def _keep(message) -> None:
+        pass
+
 
 # ---------- пользователи ----------
 @view("users", "users")
@@ -239,6 +245,7 @@ async def act_broadcast_new(ctx: Ctx):
 @on_input("bcnew", "broadcast")
 async def in_broadcast(ctx: Ctx, message: Message):
     drafts[ctx.user_id] = {"msg": message.message_id, "buttons": [], "aud": "all"}
+    _keep(message)
     return "a:bcc"
 
 
@@ -252,6 +259,7 @@ async def in_broadcast_forward(ctx: Ctx, message: Message):
     if message.media_group_id:
         raise InputError("Альбомы не поддерживаются, перешли один пост.")
     drafts[ctx.user_id] = {"msg": message.message_id, "buttons": [], "aud": "all", "forward": True}
+    _keep(message)
     return "a:bcc"
 
 

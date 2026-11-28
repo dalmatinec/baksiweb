@@ -1,6 +1,7 @@
 """Копии ботов клиентов: токен, настройки, пауза, удаление, события от самих ботов."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -76,6 +77,7 @@ class Instances:
             "bot_username": row["bot_username"],
             "bot_name": row["bot_name"],
             "has_token": bool(row["token_enc"]),
+            "token_bad": bool(row["token_bad"]),
             "status": row["status"],
             "status_text": STATUS_TEXT.get(row["status"], row["status"]),
             "status_note": row["status_note"],
@@ -118,7 +120,16 @@ class Instances:
                                   info.id, instance_id)
         if other:
             raise InstanceError(f"Бот @{info.username} уже подключён к другой копии. Создайте отдельного бота")
+        mirror = await self.db.one("SELECT instance_id FROM mirrors WHERE bot_id = ?", info.id)
+        if mirror and mirror["instance_id"] != instance_id:
+            raise InstanceError(f"Бот @{info.username} уже зеркало другого бота. Создайте отдельного бота")
+        if mirror:  # зеркало этого же бота становится основным
+            await self.db.run("DELETE FROM mirrors WHERE bot_id = ?", info.id)
         changed = bool(row["bot_id"]) and row["bot_id"] != info.id
+        live = await self.db.value("SELECT COUNT(*) FROM mirrors WHERE instance_id = ? AND bad = 0",
+                                   instance_id, default=0)
+        if changed and live:  # людям зеркал расскажем про новый основной бот
+            await self.db.run("UPDATE instances SET announce = ? WHERE id = ?", info.username, instance_id)
         try:
             await self.db.run("UPDATE instances SET token_enc = ?, bot_id = ?, bot_username = ?, bot_name = ?, "
                               "token_bad = 0 WHERE id = ?", self.vault.encrypt(token.strip()), info.id,
@@ -128,25 +139,97 @@ class Instances:
         await self.db.audit(user_id, "set_token", f"instance:{instance_id}", f"@{info.username}")
         log.info("Копия %s: токен @%s", instance_id, info.username)
         if changed:
-            await self._bot_changed(row, info)
+            await self._bot_changed(row, info, keep_group=bool(live))
         await self.sup.restart(instance_id)
         return info
 
-    async def _bot_changed(self, row: Any, info: BotInfo) -> None:
+    # --- зеркала --------------------------------------------------------------
+    async def mirrors(self, instance_id: int) -> list[Any]:
+        return await self.db.all("SELECT id, bot_id, username, name, bad, created_at FROM mirrors "
+                                 "WHERE instance_id = ? ORDER BY id", instance_id)
+
+    async def add_mirror(self, user_id: int | None, instance_id: int, token: str) -> BotInfo:
+        """Зеркало: ещё один бот, который работает как основной (то же меню, та же база людей)."""
+        row = await self.get(instance_id, user_id)
+        if not row["token_enc"]:
+            raise InstanceError("Сначала подключите основного бота")
+        try:
+            info = await check_token(token, self.cfg.proxy_url)
+        except NetworkError:
+            raise InstanceError("Telegram сейчас не отвечает, попробуйте через минуту")
+        except TokenError as exc:
+            raise InstanceError(str(exc))
+        if self.hub_bot_id and info.id == self.hub_bot_id:
+            raise InstanceError("Это токен самой платформы. Создайте нового бота в @BotFather")
+        if info.id == row["bot_id"]:
+            raise InstanceError("Это и есть основной бот. Для зеркала создайте отдельного бота в @BotFather")
+        if await self.db.one("SELECT id FROM instances WHERE bot_id = ? AND deleted_at IS NULL", info.id):
+            raise InstanceError(f"Бот @{info.username} уже подключён как отдельный бот. Для зеркала нужен новый")
+        mirror = await self.db.one("SELECT instance_id FROM mirrors WHERE bot_id = ?", info.id)
+        if mirror:
+            raise InstanceError(f"@{info.username} уже зеркало" +
+                                (" этого бота" if mirror["instance_id"] == instance_id else " другого бота"))
+        try:
+            await self.db.run("INSERT INTO mirrors(instance_id, token_enc, bot_id, username, name, created_at) "
+                              "VALUES (?, ?, ?, ?, ?, ?)", instance_id, self.vault.encrypt(token.strip()), info.id,
+                              info.username, info.name, now())
+        except sqlite3.IntegrityError:
+            raise InstanceError(f"@{info.username} уже подключён")
+        await self.db.audit(user_id, "mirror.add", f"instance:{instance_id}", f"@{info.username}")
+        log.info("Копия %s: зеркало @%s", instance_id, info.username)
+        await self.sup.restart(instance_id)
+        return info
+
+    async def _mirror(self, user_id: int | None, instance_id: int, mirror_id: int) -> Any:
+        await self.get(instance_id, user_id)
+        m = await self.db.one("SELECT * FROM mirrors WHERE id = ? AND instance_id = ?", mirror_id, instance_id)
+        if not m:
+            raise InstanceError("Зеркало не найдено")
+        return m
+
+    async def remove_mirror(self, user_id: int | None, instance_id: int, mirror_id: int) -> str:
+        m = await self._mirror(user_id, instance_id, mirror_id)
+        await self.db.run("DELETE FROM mirrors WHERE id = ?", mirror_id)
+        await self.db.audit(user_id, "mirror.remove", f"instance:{instance_id}", f"@{m['username']}")
+        await self.sup.restart(instance_id)
+        return m["username"]
+
+    async def promote_mirror(self, user_id: int | None, instance_id: int, mirror_id: int) -> BotInfo:
+        """Сделать зеркало основным. Прежний основной, если жив, становится зеркалом."""
+        m = await self._mirror(user_id, instance_id, mirror_id)
+        token = self.vault.decrypt(m["token_enc"])
+        if not token:
+            raise InstanceError("Токен зеркала не расшифровать: сменился SECRET_KEY. Удалите зеркало и добавьте снова")
+        row = await self.get(instance_id, user_id)
+        old_token = self.vault.decrypt(row["token_enc"]) if row["token_enc"] else None
+        info = await self.set_token(user_id, instance_id, token)
+        if old_token and not row["token_bad"] and row["bot_id"] and row["bot_id"] != info.id:
+            try:
+                await self.db.run("INSERT INTO mirrors(instance_id, token_enc, bot_id, username, name, created_at) "
+                                  "VALUES (?, ?, ?, ?, ?, ?)", instance_id, self.vault.encrypt(old_token),
+                                  row["bot_id"], row["bot_username"] or "", row["bot_name"] or "", now())
+                await self.sup.restart(instance_id)
+            except sqlite3.IntegrityError:
+                pass
+        return info
+
+    async def _bot_changed(self, row: Any, info: BotInfo, keep_group: bool = False) -> None:
         """Подключили ДРУГОГО бота (старого удалили). Новый бот не состоит в группах и каналах старого,
         а пользователи ещё не нажимали у него /start. Данные, тексты и картинки (они хранятся на диске) остаются."""
         instance_id = row["id"]
         log.info("Копия %s сменила бота %s -> %s", instance_id, row["bot_id"], info.id)
         module = self.catalog.get(row["product"])
         state = json.loads(row["state"] or "{}")
-        old_group = state.pop("title", None) if state.get("chat_id") else None
-        state.pop("chat_id", None)
+        old_group = None
+        if not keep_group:  # без зеркал группу обслуживать некому, пока новый бот туда не добавлен
+            old_group = state.pop("title", None) if state.get("chat_id") else None
+            state.pop("chat_id", None)
         state["bot_changed_at"] = now()
         state["old_bot"] = row["bot_username"]
         await self.db.run("UPDATE instances SET state = ? WHERE id = ?", json.dumps(state, ensure_ascii=False),
                           instance_id)
         kit_state = self.cfg.instances_dir / str(instance_id) / "kit_state.json"
-        if kit_state.exists():  # привязка группы была у старого бота
+        if kit_state.exists() and not keep_group:  # привязка группы была у старого бота
             try:
                 ks = json.loads(kit_state.read_text(encoding="utf-8"))
                 ks.pop("chat_id", None)
@@ -159,6 +242,9 @@ class Instances:
         text = (f"🔄 {module.title if module else 'Бот'}: подключён новый бот @{info.username} вместо "
                 f"@{row['bot_username'] or '—'}. Все данные и настройки на месте.\n\n"
                 "Что нужно сделать, потому что это другой бот:\n" + hint)
+        if keep_group:
+            text += ("\n\n🪞 Зеркала работают дальше, группа и каналы остаются за ними. Добавьте нового бота "
+                     "туда же админом. Людям зеркал отправим сообщение про новый основной бот.")
         if old_group and module and module.needs_bind:
             text += f"\n\nПрежняя группа: «{old_group}». Привязка сброшена: добавьте нового бота и отправьте " \
                     f"<code>/bind {row['bind_code']}</code>."
@@ -272,10 +358,20 @@ class Instances:
         if not row:
             return
         state = json.loads(row["state"] or "{}")
+        if kind == "bot_bad":
+            await self._bot_bad(row, int(event.get("bot_id") or 0))
+            return
+        if kind == "announced":
+            await self.db.run("UPDATE instances SET announce = '' WHERE id = ?", instance_id)
+            self.notifier.send(row["user_id"], f"📣 Людям зеркал отправлено сообщение про новый основной бот "
+                                               f"@{event.get('username') or row['bot_username']}: "
+                                               f"доставлено {int(event.get('sent') or 0)}.")
+            return
         if kind == "ready":
-            await self.db.run("UPDATE instances SET bot_username = ?, bot_name = ? WHERE id = ?",
-                              event.get("username") or row["bot_username"], event.get("name") or row["bot_name"],
-                              instance_id)
+            if not event.get("main_down"):  # без основного бота отчитывается зеркало: имя основного не трогаем
+                await self.db.run("UPDATE instances SET bot_username = ?, bot_name = ? WHERE id = ?",
+                                  event.get("username") or row["bot_username"], event.get("name") or row["bot_name"],
+                                  instance_id)
             if event.get("chat_id") and not state.get("chat_id"):
                 state["chat_id"] = event["chat_id"]
         elif kind == "bound":
@@ -304,6 +400,38 @@ class Instances:
                           instance_id)
         self.sup.status_cache.pop(instance_id, None)
         self.sup.poke()
+
+    async def _bot_bad(self, row: Any, bot_id: int) -> None:
+        """Telegram отклонил токен основного бота или зеркала (бота снесли или сбросили токен)."""
+        iid = row["id"]
+        if not bot_id:
+            return
+        if bot_id == row["bot_id"]:
+            if row["token_bad"]:
+                return
+            await self.db.run("UPDATE instances SET token_bad = 1 WHERE id = ?", iid)
+            live = await self.db.all("SELECT username FROM mirrors WHERE instance_id = ? AND bad = 0", iid)
+            if live:
+                names = ", ".join(f"@{m['username']}" for m in live)
+                self.notifier.send(row["user_id"],
+                                   f"⚠️ Telegram снёс основного бота @{row['bot_username']}.\n"
+                                   f"Зеркала работают дальше: {names}.\n\n"
+                                   "Создайте нового бота в @BotFather и вставьте его токен: «Мои боты» → бот → "
+                                   "«Сменить токен». Или сделайте основным одно из зеркал. Людям зеркал сразу "
+                                   "придёт сообщение про новый основной бот.")
+            else:
+                await self.on_problem(iid, "token", "")
+        else:
+            m = await self.db.one("SELECT * FROM mirrors WHERE instance_id = ? AND bot_id = ?", iid, bot_id)
+            if not m or m["bad"]:
+                return
+            await self.db.run("UPDATE mirrors SET bad = 1 WHERE id = ?", m["id"])
+            self.notifier.send(row["user_id"], f"🪞 Telegram снёс зеркало @{m['username']} бота "
+                                               f"@{row['bot_username']}. Бот работает дальше без него. Удалите "
+                                               "зеркало в карточке бота или добавьте новое.")
+        await self.db.audit(None, "bot_bad", f"instance:{iid}", str(bot_id))
+        self.sup.status_cache.pop(iid, None)
+        asyncio.create_task(self.sup.restart(iid))  # перезапуск без мёртвого токена; не ждём - мы внутри чтения его вывода
 
     async def on_problem(self, instance_id: int, kind: str, details: str) -> None:
         key = (0 if kind in ("low_memory", "capacity") else instance_id, kind)  # про сервер - одно сообщение в час

@@ -596,3 +596,13 @@ table.t tr:last-child td { border-bottom: 0; }
 .sess-list li { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 12px; border-radius: 12px; background: rgba(255, 255, 255, .04); }
 .sess-list b { display: block; font-size: 14px; font-weight: 600; }
 .sess-list span { font-size: 12.5px; color: var(--ink-3, var(--ink-2)); }
+
+/* зеркала */
+.mirror-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 6px; }
+.mirror-list li { display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 12px; border-radius: 12px; background: rgba(255, 255, 255, .04); }
+.mirror-list .grow { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.mirror-list a { display: block; font-weight: 600; color: var(--ink); text-decoration: none; overflow: hidden; text-overflow: ellipsis; }
+.mirror-list .grow span { font-size: 12.5px; color: var(--ink-2); }
+.mirror-list .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--accent); }
+.mirror-list .dot.bad { background: #e5786d; }
+@media (max-width: 520px) { .mirror-list li { flex-wrap: wrap; } .mirror-list .grow { flex: 1 1 60%; } }

@@ -163,6 +163,21 @@ MIGRATIONS: list[str] = [
     """,
     # 2: откуда открыт сеанс (кабинет в Telegram, пароль, ссылка из бота, виджет) — для списка «Кто ещё вошёл»
     "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
+    # 3: зеркала - дополнительные токены того же бота (общая база людей и настройки)
+    """
+    CREATE TABLE mirrors (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        instance_id  INTEGER NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+        token_enc    TEXT NOT NULL,
+        bot_id       INTEGER NOT NULL UNIQUE,
+        username     TEXT NOT NULL DEFAULT '',
+        name         TEXT NOT NULL DEFAULT '',
+        bad          INTEGER NOT NULL DEFAULT 0,
+        created_at   INTEGER NOT NULL
+    );
+    CREATE INDEX mirrors_instance ON mirrors(instance_id);
+    ALTER TABLE instances ADD COLUMN announce TEXT NOT NULL DEFAULT '';
+    """,
 ]
 
 

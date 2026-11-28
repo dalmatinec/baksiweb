@@ -24,6 +24,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, Message, ReactionTypeEmoji
 
 import baksi_kit as kit
+import baksi_mirrors
 from baksi_captcha import Captcha, menu_button
 from baksi_db import ModuleDB
 
@@ -579,9 +580,11 @@ async def main() -> None:
         raise SystemExit("BOT_TOKEN не задан")
     db = ModuleDB(Path(kit.data_dir()) / "express.db", MIGRATIONS)
     await db.connect()
-    bot = Bot(token, session=kit.session(), default=DefaultBotProperties(parse_mode="HTML"))
+    bots = baksi_mirrors.create(token, session=kit.session(), default=DefaultBotProperties(parse_mode="HTML"))
+    bot = bots[0]  # основной; зеркала работают как он же (общая база)
     ex = Express(bot, db)
     dp = Dispatcher(storage=MemoryStorage(), ex=ex)
+    mirrors = await baksi_mirrors.setup(dp, bots)
     dp.include_router(kit.bind_router())
     dp.include_router(router)
 
@@ -592,10 +595,11 @@ async def main() -> None:
     await kit.ready(bot)
     task = asyncio.create_task(cleanup(db))
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        await dp.start_polling(*mirrors.polling_bots(), allowed_updates=dp.resolve_used_update_types())
     finally:
         task.cancel()
         await captcha.close()
+        await mirrors.close()
         await db.close()
         await bot.session.close()
 

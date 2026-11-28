@@ -453,7 +453,32 @@ def create_web(app: App) -> FastAPI:
         data = app.instances.view(await own(instance_id, user), with_logs=app.is_owner(user["id"]))
         if not app.is_owner(user["id"]):
             data.pop("runtime", None)  # техническое: память, pid - только администрации
+        data["mirrors"] = [{"id": m["id"], "username": m["username"], "bad": bool(m["bad"])}
+                           for m in await app.instances.mirrors(instance_id)]
         return data
+
+    @web.post("/api/bots/{instance_id}/mirrors")
+    async def mirror_add(request: Request, instance_id: int, body: dict = Body(...), user=Depends(current_user)):
+        limiter.check(client_ip(request), "token", 15, 60)
+        inst = await own(instance_id, user)
+        try:
+            info = await app.instances.add_mirror(None, inst["id"], str(body.get("token", "")))
+        except InstanceError as exc:
+            raise bad(exc)
+        return {"ok": True, "username": info.username}
+
+    @web.post("/api/bots/{instance_id}/mirrors/{mirror_id}")
+    async def mirror_action(instance_id: int, mirror_id: int, body: dict = Body(...), user=Depends(current_user)):
+        inst = await own(instance_id, user)
+        try:
+            if body.get("action") == "main":
+                info = await app.instances.promote_mirror(None, inst["id"], mirror_id)
+                return {"ok": True, "username": info.username}
+            if body.get("action") == "delete":
+                return {"ok": True, "username": await app.instances.remove_mirror(None, inst["id"], mirror_id)}
+        except InstanceError as exc:
+            raise bad(exc)
+        raise HTTPException(400, "Неизвестное действие")
 
     @web.post("/api/bots/{instance_id}/token")
     async def bot_token(request: Request, instance_id: int, body: dict = Body(...), user=Depends(current_user)):

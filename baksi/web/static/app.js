@@ -836,6 +836,9 @@ async function pageBot(id) {
   if (!b.has_token) alerts.push(h("div", { class: "panel", style: "display:grid;gap:12px;border:2px solid var(--accent)" }, h("h2", { style: "margin:0" }, "Подключите своего бота"), tokenForm()));
   if (b.bot_changed) alerts.push(h("div", { class: "alert warn" }, h("b", {}, `Подключён новый бот вместо @${b.bot_changed.old || "старого"}`),
     h("span", { style: "white-space:pre-line" }, b.bot_changed.hint || "Добавьте нового бота во все группы и каналы, где работал старый.")));
+  const liveMirrors = (b.mirrors || []).filter((m) => !m.bad);
+  if (b.token_bad && liveMirrors.length) alerts.push(h("div", { class: "alert bad" }, h("b", {}, "Основного бота снесли, работают зеркала"),
+    `Сейчас бот отвечает через ${liveMirrors.map((m) => "@" + m.username).join(", ")}. Вставьте токен нового бота или сделайте основным зеркало ниже: людям зеркал придёт сообщение с новым адресом.`, tokenForm()));
   if (b.status === "token_invalid") alerts.push(h("div", { class: "alert bad" }, h("b", {}, "Telegram отклонил токен"), "Бота удалили или сбросили токен в @BotFather. Данные и настройки сохранены: вставьте новый токен.", tokenForm()));
   if (b.status === "expired") alerts.push(h("div", { class: "alert bad" }, h("b", {}, "Подписка закончилась"), `Бот остановлен, данные хранятся ещё некоторое время.`, h("a", { class: "btn primary", href: `#/renew/${b.product}/${b.id}` }, "Продлить")));
   if (b.status === "crashed") alerts.push(h("div", { class: "alert bad" }, h("b", {}, "Бот несколько раз упал при запуске"), b.status_note || "Мы уже получили уведомление. Попробуйте перезапустить или посмотрите события ниже."));
@@ -899,6 +902,7 @@ async function pageBot(id) {
           b.needs_bind ? h("button", { class: "btn", onclick: (e) => act(e.currentTarget, () => api("POST", `/api/bots/${id}/action`, { action: "bind_code" }), "Новый код создан").then(route) }, "Новый код /bind") : null),
         b.has_token && b.status !== "token_invalid" ? h("details", { style: "margin-top:16px" }, h("summary", { style: "cursor:pointer;color:var(--ink-2)" }, "Сменить токен"), h("div", { style: "margin-top:12px" }, tokenForm())) : null,
         rt.running && b.logs ? h("p", { class: "hint", style: "margin-top:14px" }, `Работает ${Math.floor(rt.uptime / 3600)} ч ${Math.floor(rt.uptime % 3600 / 60)} мин · память ${rt.rss_mb} из ${rt.mem_limit_mb} МБ`) : null)),
+    b.has_token ? mirrorsPanel(b) : null,
     settingsPanel,
     b.logs ? h("div", { class: "panel" }, h("h2", {}, "События (видно только администрации)", h("button", { class: "btn small", onclick: async () => { const r = await api("GET", `/api/bots/${id}`); logsBox.textContent = (r.logs || []).join("\n") || "Событий пока нет."; logsBox.scrollTop = logsBox.scrollHeight; } }, "Обновить")), logsBox) : null,
     h("details", { class: "panel more" }, h("summary", {}, "Бэкап (по желанию)"),
@@ -930,6 +934,34 @@ async function pageBot(id) {
       if (fresh.status !== b.status || !!fresh.group !== !!b.group || fresh.has_token !== b.has_token) route();
     } catch (e) { /* молча */ }
   }, 5000);
+}
+
+function mirrorsPanel(b) {
+  const id = b.id;
+  const mirrors = b.mirrors || [];
+  const input = h("input", { type: "text", placeholder: "Токен зеркала 123456789:AA…", autocomplete: "off", spellcheck: "false", "aria-label": "Токен зеркала" });
+  const addBtn = h("button", { class: "btn primary", type: "submit" }, "Добавить");
+  const action = async (e, m, kind) => {
+    if (kind === "main" && !confirm(`Сделать @${m.username} основным ботом?`)) return;
+    const r = await act(e.currentTarget, () => api("POST", `/api/bots/${id}/mirrors/${m.id}`, { action: kind }),
+      kind === "main" ? `Основной бот теперь @${m.username}` : "Зеркало удалено");
+    if (r) setTimeout(route, 600);
+  };
+  return h("div", { class: "panel" },
+    h("h2", {}, "Зеркала"),
+    h("p", { class: "muted" }, "Зеркало — ещё один бот с тем же меню, настройками и базой людей. Если Telegram снесёт основного, зеркала продолжат работать. Когда вы вставите токен нового основного, людям зеркал придёт сообщение с его адресом."),
+    mirrors.length ? h("ul", { class: "mirror-list" }, mirrors.map((m) => h("li", {},
+      h("span", { class: "dot " + (m.bad ? "bad" : "ok"), "aria-hidden": "true" }),
+      h("div", { class: "grow" }, h("a", { href: `https://t.me/${m.username}`, target: "_blank", rel: "noopener" }, "@" + m.username),
+        h("span", {}, m.bad ? "Снесён Telegram" : "Работает")),
+      m.bad ? null : h("button", { class: "btn small", type: "button", onclick: (e) => action(e, m, "main") }, "Сделать основным"),
+      h("button", { class: "btn small ghost", type: "button", "aria-label": `Удалить @${m.username}`, onclick: (e) => action(e, m, "delete") }, "Удалить")))) : null,
+    h("form", { style: "display:grid;gap:8px;margin-top:12px", onsubmit: async (e) => {
+      e.preventDefault();
+      const r = await act(addBtn, () => api("POST", `/api/bots/${id}/mirrors`, { token: input.value.trim() }));
+      if (r) { toast(`Зеркало @${r.username} подключено`); setTimeout(route, 900); }
+    } }, h("div", { style: "display:flex;gap:8px" }, input, addBtn),
+      h("p", { class: "hint" }, "Создайте отдельного бота в @BotFather и вставьте его токен. Если бот работает в группе или канале, добавьте туда и зеркало админом.")));
 }
 
 // ---------- кошелёк и рефералы ----------

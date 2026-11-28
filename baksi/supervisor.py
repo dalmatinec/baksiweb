@@ -59,6 +59,7 @@ class Proc:
     crashed_until: float = 0.0
     stopping: bool = False
     starting: bool = False      # запуск уже запланирован: второй раз не запускаем (иначе два процесса на один токен)
+    restart_pending: bool = False  # просили перезапустить, пока шёл запуск
     saw_unauthorized: bool = False
     rss_mb: float = 0.0
     over_limit: int = 0         # сколько проверок подряд память выше лимита
@@ -176,6 +177,8 @@ class Supervisor:
             proc.crashed_until = proc.retry_at = 0
             if proc.running:
                 await self._stop(proc, "перезапуск")
+            elif proc.starting:  # запускается со старыми настройками: перезапустим, как только поднимется
+                proc.restart_pending = True
         self.poke()
 
     def runtime(self, instance_id: int) -> dict[str, Any]:
@@ -215,7 +218,7 @@ class Supervisor:
         self.status_cache[instance_id] = (status, note)
         await self.db.run("UPDATE instances SET status = ?, status_note = ? WHERE id = ?", status, note, instance_id)
 
-    def _blocker(self, inst: Any, module: Module | None) -> tuple[str, str] | None:
+    def _blocker(self, inst: Any, module: Module | None, live_mirrors: int = 0) -> tuple[str, str] | None:
         """Почему копия не должна работать (статус, пояснение) или None, если должна."""
         if inst["deleted_at"]:
             return "deleted", ""
@@ -223,7 +226,7 @@ class Supervisor:
             return "unavailable", "Модуль временно недоступен"
         if not inst["token_enc"]:
             return "setup", "Нужен токен бота"
-        if inst["token_bad"]:
+        if inst["token_bad"] and not live_mirrors:  # с живыми зеркалами бот работает и без основного
             return "token_invalid", "Telegram отклонил токен"
         if inst["frozen"]:
             return "frozen", "Заморожен администрацией"
@@ -237,11 +240,13 @@ class Supervisor:
         rows = await self.db.all("SELECT * FROM instances WHERE deleted_at IS NULL OR id IN (%s)" %
                                  (",".join(str(i) for i in self.procs) or "0"))
         seen: set[int] = set()
+        live_mirrors = {r["instance_id"]: r["n"] for r in await self.db.all(
+            "SELECT instance_id, COUNT(*) AS n FROM mirrors WHERE bad = 0 GROUP BY instance_id")}
         for inst in rows:
             iid = inst["id"]
             seen.add(iid)
             module = self.catalog.get(inst["product"])
-            blocker = self._blocker(inst, module)
+            blocker = self._blocker(inst, module, live_mirrors.get(iid, 0))
             proc = self.procs.get(iid)
             if blocker:
                 if proc and proc.running:
@@ -254,7 +259,9 @@ class Supervisor:
                 proc = self.procs[iid] = Proc(iid, module)
             if proc.running:
                 state = json.loads(inst["state"] or "{}")
-                if module.needs_bind and not state.get("chat_id"):
+                if inst["token_bad"]:
+                    await self._set_status(iid, "running", "Основного бота снесли, работают зеркала. Вставьте новый токен")
+                elif module.needs_bind and not state.get("chat_id"):
                     await self._set_status(iid, "waiting_bind", "Привяжите группу командой /bind")
                 else:
                     await self._set_status(iid, "running", "")
@@ -321,6 +328,11 @@ class Supervisor:
             await self._start_locked(proc, inst)
         finally:
             proc.starting = False
+        if proc.restart_pending:
+            proc.restart_pending = False
+            if proc.running:
+                await self._stop(proc, "перезапуск: настройки поменялись во время запуска")
+            self.poke()
 
     async def _start_locked(self, proc: Proc, inst: Any) -> None:
         async with self.start_sem:
@@ -330,6 +342,15 @@ class Supervisor:
             if not token:
                 await self._set_status(proc.instance_id, "token_invalid", "Токен не расшифровать: сменился SECRET_KEY")
                 return
+            # Зеркала: тот же бот под другими токенами. Основного снесли - первым становится зеркало.
+            mirror_tokens = [t for t in (self.vault.decrypt(r["token_enc"]) for r in await self.db.all(
+                "SELECT token_enc FROM mirrors WHERE instance_id = ? AND bad = 0 ORDER BY id", proc.instance_id)) if t]
+            main_down = bool(inst["token_bad"])
+            if main_down:
+                if not mirror_tokens:
+                    await self._set_status(proc.instance_id, "token_invalid", "Telegram отклонил токен")
+                    return
+                token = mirror_tokens.pop(0)
             await self._set_status(proc.instance_id, "starting", "")
             data_dir = self.cfg.instances_dir / str(proc.instance_id)
             data_dir.mkdir(parents=True, exist_ok=True)
@@ -353,6 +374,12 @@ class Supervisor:
             }
             if self.cfg.proxy_url:
                 env["PROXY_URL"] = self.cfg.proxy_url
+            if mirror_tokens:
+                env["MIRROR_TOKENS"] = ",".join(mirror_tokens)
+            if main_down:
+                env["BAKSI_MAIN_DOWN"] = "1"
+            elif inst["announce"]:
+                env["BAKSI_ANNOUNCE"] = inst["announce"]
             proc.log_file = self.cfg.logs_dir / f"{proc.instance_id}.log"
             proc.saw_unauthorized = False
             proc.stopping = False
@@ -435,7 +462,9 @@ class Supervisor:
         self.poke()
 
     async def _recheck_token(self, proc: Proc) -> None:
-        row = await self.db.one("SELECT token_enc FROM instances WHERE id = ?", proc.instance_id)
+        row = await self.db.one("SELECT token_enc, token_bad FROM instances WHERE id = ?", proc.instance_id)
+        if row and row["token_bad"]:
+            return  # уже знаем (бот работает на зеркалах или остановлен)
         token = self.vault.decrypt(row["token_enc"]) if row else None
         if not token:
             return

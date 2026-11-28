@@ -1,6 +1,8 @@
 """Медиа хранятся оригиналами на диске, а file_id - отдельно для каждого бота.
 Сменили токен → file_id нового бота ещё нет → файл заливается с диска, file_id запоминается.
-Нет ни file_id, ни файла → возвращаем None, вызывающий код покажет экран без медиа."""
+Нет ни file_id, ни файла → возвращаем None, вызывающий код покажет экран без медиа.
+Зеркала (несколько токенов у одного бота): file_id у каждого бота свой, поэтому кэш - по боту, через которого
+сообщение реально уйдёт этому человеку."""
 import asyncio
 import hashlib
 import logging
@@ -23,6 +25,12 @@ from aiogram.types import (
 from .db import Database
 
 log = logging.getLogger(__name__)
+
+try:  # под платформой: через какого бота (основной или зеркало) уйдёт сообщение
+    from baksi_mirrors import executor_id as _executor_id
+except ImportError:  # сам по себе: бот всегда один
+    def _executor_id(bot: Bot, chat_id: int) -> int:
+        return bot.id
 
 TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API не отдаёт ботам файлы больше 20 МБ
 KINDS = ("photo", "animation", "video")
@@ -48,7 +56,8 @@ class MediaStore:
         self.bot_id = 0
         self.files: dict[int, MediaFile] = {}
         self._save_lock = asyncio.Lock()  # проверка «такой файл уже есть» и вставка - одним шагом
-        self.file_ids: dict[int, str] = {}
+        self.file_ids: dict[int, str] = {}  # file_id основного бота
+        self.other_ids: dict[tuple[int, int], str] = {}  # (бот-зеркало, media_id) -> file_id
         self.on_missing: Callable[[int], Awaitable[None]] | None = None
         self._reported_missing: set[int] = set()
 
@@ -59,10 +68,9 @@ class MediaStore:
             r["id"]: MediaFile(r["id"], self.dir / r["path"], r["kind"], r["size"])
             for r in await self.db.fetchall("SELECT id, path, kind, size FROM media")
         }
-        self.file_ids = {
-            r["media_id"]: r["file_id"]
-            for r in await self.db.fetchall("SELECT media_id, file_id FROM media_file_ids WHERE bot_id = ?", (bot_id,))
-        }
+        rows = await self.db.fetchall("SELECT media_id, bot_id, file_id FROM media_file_ids")
+        self.file_ids = {r["media_id"]: r["file_id"] for r in rows if r["bot_id"] == bot_id}
+        self.other_ids = {(r["bot_id"], r["media_id"]): r["file_id"] for r in rows if r["bot_id"] != bot_id}
 
     def get(self, media_id: int | None) -> MediaFile | None:
         return self.files.get(media_id) if media_id else None
@@ -88,7 +96,7 @@ class MediaStore:
                 return await bot.send_animation(chat_id, animation=src, **common)
             return await bot.send_video(chat_id, video=src, supports_streaming=True, **common)
 
-        return await self._run(m, call)
+        return await self._run(m, call, _executor_id(bot, chat_id))
 
     async def edit(
         self, bot: Bot, chat_id: int, message_id: int, media_id: int, caption: str,
@@ -109,10 +117,15 @@ class MediaStore:
             assert isinstance(result, Message)
             return result
 
-        return await self._run(m, call)
+        return await self._run(m, call, _executor_id(bot, chat_id))
 
-    async def _run(self, m: MediaFile, call: Callable[[str | FSInputFile], Awaitable[Message]]) -> Message | None:
-        file_id = self.file_ids.get(m.id)
+    def _fid(self, bid: int, media_id: int) -> str | None:
+        return self.file_ids.get(media_id) if bid == self.bot_id else self.other_ids.get((bid, media_id))
+
+    async def _run(self, m: MediaFile, call: Callable[[str | FSInputFile], Awaitable[Message]],
+                   bid: int | None = None) -> Message | None:
+        bid = self.bot_id if bid is None else bid
+        file_id = self._fid(bid, m.id)
         if file_id is not None:
             try:
                 msg = await call(file_id)
@@ -121,27 +134,35 @@ class MediaStore:
                 if not _is_file_error(e):
                     raise
                 log.warning("file_id медиа %s не принят (%s), заливаю с диска", m.id, e.message)
-                await self._forget(m.id)
+                await self._forget(m.id, bid)
         if not m.path.exists():
             await self._report_missing(m.id)
             return None
         msg = await call(FSInputFile(m.path))
-        await self._remember(m, msg)
+        await self._remember(m, msg, bid)
         return msg
 
-    async def _remember(self, m: MediaFile, msg: Message) -> None:
+    async def _remember(self, m: MediaFile, msg: Message, bid: int | None = None) -> None:
+        bid = self.bot_id if bid is None else bid
         file_id = _extract_file_id(msg, m.kind)
-        if file_id and self.file_ids.get(m.id) != file_id:
-            self.file_ids[m.id] = file_id
+        if file_id and self._fid(bid, m.id) != file_id:
+            if bid == self.bot_id:
+                self.file_ids[m.id] = file_id
+            else:
+                self.other_ids[(bid, m.id)] = file_id
             await self.db.execute(
                 "INSERT OR REPLACE INTO media_file_ids(media_id, bot_id, file_id) VALUES (?, ?, ?)",
-                (m.id, self.bot_id, file_id),
+                (m.id, bid, file_id),
             )
 
-    async def _forget(self, media_id: int) -> None:
-        self.file_ids.pop(media_id, None)
+    async def _forget(self, media_id: int, bid: int | None = None) -> None:
+        bid = self.bot_id if bid is None else bid
+        if bid == self.bot_id:
+            self.file_ids.pop(media_id, None)
+        else:
+            self.other_ids.pop((bid, media_id), None)
         await self.db.execute(
-            "DELETE FROM media_file_ids WHERE media_id = ? AND bot_id = ?", (media_id, self.bot_id)
+            "DELETE FROM media_file_ids WHERE media_id = ? AND bot_id = ?", (media_id, bid)
         )
 
     async def _report_missing(self, media_id: int) -> None:
@@ -163,9 +184,10 @@ class MediaStore:
             raise MediaError(f"Файл весит {len(data) / 1048576:.1f} МБ, а можно не больше {limit / 1048576:.0f} МБ.")
         sha = hashlib.sha256(data).hexdigest()
         async with self._save_lock:
-            return await self._store(sha, data, kind, ext, file_id, reusable)
+            return await self._store(sha, data, kind, ext, file_id, reusable, bot.id)
 
-    async def _store(self, sha: str, data: bytes, kind: str, ext: str, file_id: str, reusable: bool) -> int:
+    async def _store(self, sha: str, data: bytes, kind: str, ext: str, file_id: str, reusable: bool,
+                     bid: int | None = None) -> int:
         existing = await self.db.fetchone("SELECT id, path, kind, size FROM media WHERE sha256 = ?", (sha,))
         if existing is not None:
             media_id = existing["id"]
@@ -188,11 +210,15 @@ class MediaStore:
         media_id = (await self.db.fetchone("SELECT id FROM media WHERE sha256 = ?", (sha,)))["id"]
         m = MediaFile(media_id, path, kind, len(data))
         self.files[media_id] = m
-        if reusable:  # file_id входящего фото/GIF/видео годится и для отправки
-            self.file_ids[media_id] = file_id
+        bid = self.bot_id if bid is None else bid
+        if reusable:  # file_id входящего фото/GIF/видео годится для отправки тем же ботом, что его получил
+            if bid == self.bot_id:
+                self.file_ids[media_id] = file_id
+            else:
+                self.other_ids[(bid, media_id)] = file_id
             await self.db.execute(
                 "INSERT OR REPLACE INTO media_file_ids(media_id, bot_id, file_id) VALUES (?, ?, ?)",
-                (media_id, self.bot_id, file_id),
+                (media_id, bid, file_id),
             )
         return media_id
 
@@ -224,6 +250,7 @@ class MediaStore:
         m = self.files[media_id]
         m.kind = kind
         self.file_ids.pop(media_id, None)
+        self.other_ids = {k: v for k, v in self.other_ids.items() if k[1] != media_id}
         await self.db.execute("UPDATE media SET kind = ? WHERE id = ?", (kind, media_id))
         await self.db.execute("DELETE FROM media_file_ids WHERE media_id = ?", (media_id,))
 
@@ -237,6 +264,7 @@ class MediaStore:
         for r in rows:
             m = self.files.pop(r["id"], None)
             self.file_ids.pop(r["id"], None)
+            self.other_ids = {k: v for k, v in self.other_ids.items() if k[1] != r["id"]}
             await self.db.execute("DELETE FROM media WHERE id = ?", (r["id"],))
             if m is not None:
                 m.path.unlink(missing_ok=True)

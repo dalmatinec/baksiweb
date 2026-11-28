@@ -44,6 +44,7 @@ class Form(StatesGroup):
     broadcast = State()
     design_text = State()
     design_button = State()
+    mirror_token = State()
 
 
 def esc(text: Any) -> str:
@@ -355,6 +356,15 @@ async def bot_card(target: Message | CallbackQuery, app: App, instance_id: int, 
     elif v["status"] == "token_invalid":
         lines += ["", "Telegram отклонил токен. Данные сохранены: просто вставьте новый токен."]
         rows.append([b("🔑 Вставить новый токен", f"tok:{instance_id}", style="danger")])
+    mirrors = await app.instances.mirrors(instance_id) if v["has_token"] else []
+    live = [m for m in mirrors if not m["bad"]]
+    if v["token_bad"] and live:
+        lines += ["", f"⚠️ <b>Основного бота снесли.</b> Работают зеркала: "
+                      f"{', '.join('@' + esc(m['username']) for m in live)}.",
+                  "Вставьте токен нового бота или сделайте основным зеркало: людям зеркал придёт сообщение."]
+        rows.append([b("🔑 Вставить новый токен", f"tok:{instance_id}", style="danger")])
+    elif live:
+        lines.append(f"🪞 Зеркала: {', '.join('@' + esc(m['username']) for m in live)}")
     if v["bot_changed"]:
         lines += ["", f"🔄 <b>Подключён новый бот вместо @{esc(v['bot_changed']['old'] or '—')}.</b> Что сделать:",
                   esc(v["bot_changed"]["hint"])]
@@ -376,7 +386,9 @@ async def bot_card(target: Message | CallbackQuery, app: App, instance_id: int, 
                      else b("⏸ Остановить", f"pause:{instance_id}"),
                      b("🔁 Перезапустить", f"restart:{instance_id}")])
         rows.append([b("🔑 Сменить токен", f"tok:{instance_id}"),
-                     b("📜 Логи", f"logs:{instance_id}") if app.is_owner(uid) else None])
+                     b(f"🪞 Зеркала ({len(live)})" if mirrors else "🪞 Зеркала", f"mir:{instance_id}")])
+        if app.is_owner(uid):
+            rows.append([b("📜 Логи", f"logs:{instance_id}")])
     bool_settings = [s for s in v["settings_schema"] if s["type"] == "bool"]
     for s in bool_settings:
         on = v["settings"].get(s["key"], s["default"])
@@ -512,6 +524,103 @@ async def token_enter(message: Message, app: App, state: FSMContext) -> None:
     await state.set_state(None)
     await wait.edit_text(f"✅ Бот @{esc(info.username)} подключён и запускается.")
     await bot_card(message, app, iid, state)
+
+
+# --- зеркала --------------------------------------------------------------------
+MIRRORS_ABOUT = ("🪞 <b>Зеркала</b>\n"
+                 "Зеркало - ещё один бот с тем же меню, настройками и базой людей. Если Telegram снесёт основного, "
+                 "зеркала продолжат работать, а когда вы вставите токен нового основного, людям зеркал придёт "
+                 "сообщение с его адресом.\n\n"
+                 "Чтобы зеркало работало и в группе или канале бота, добавьте его туда админом, как основного.")
+
+
+async def mirrors_screen(target: Message | CallbackQuery, app: App, iid: int, note: str = "") -> None:
+    uid = target.from_user.id
+    row = await app.instances.get(iid, None if app.is_owner(uid) else uid)
+    mirrors = await app.instances.mirrors(iid)
+    lines = [MIRRORS_ABOUT, ""]
+    if note:
+        lines = [note, ""] + lines
+    if mirrors:
+        lines.append(f"Основной: @{esc(row['bot_username'])}" + (" ⛔️ снесён" if row["token_bad"] else ""))
+        for m in mirrors:
+            lines.append(f"{'⛔️' if m['bad'] else '✅'} @{esc(m['username'])}" + (" - снесён" if m["bad"] else ""))
+    else:
+        lines.append("Зеркал пока нет.")
+    rows: list[list] = []
+    for m in mirrors:
+        rows.append([b(f"⭐ Основным: @{m['username']}", f"mirp:{iid}:{m['id']}") if not m["bad"] else
+                     b(f"@{m['username']}", "noop"),
+                     b("🗑", f"mird:{iid}:{m['id']}", style="danger")])
+    rows.append([b("➕ Добавить зеркало", f"mira:{iid}", style="success")])
+    rows.append([b("⬅️ К боту", f"bot:{iid}")])
+    await render(target, "\n".join(lines), kb(*rows))
+
+
+@router.callback_query(F.data.startswith("mir:"))
+async def mirrors_open(call: CallbackQuery, app: App, state: FSMContext) -> None:
+    await state.set_state(None)
+    try:
+        await mirrors_screen(call, app, int(call.data.split(":")[1]))
+    except InstanceError as exc:
+        await call.answer(str(exc), show_alert=True)
+
+
+@router.callback_query(F.data.startswith("mira:"))
+async def mirror_add(call: CallbackQuery, app: App, state: FSMContext) -> None:
+    iid = int(call.data.split(":")[1])
+    await state.set_state(Form.mirror_token)
+    await state.update_data(mirror_for=iid)
+    await call.message.answer("Создайте нового бота в @BotFather (/newbot) и отправьте сюда его токен.\n"
+                              "Сообщение с токеном я сразу удалю.",
+                              reply_markup=kb([b("Отмена", f"mir:{iid}")]))
+    await call.answer()
+
+
+@router.message(Form.mirror_token, F.text)
+async def mirror_token_enter(message: Message, app: App, state: FSMContext) -> None:
+    iid = (await state.get_data()).get("mirror_for")
+    token = message.text.strip()
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+    if not iid:
+        await state.clear()
+        return
+    wait = await message.answer("Проверяю токен…")
+    try:
+        info = await app.instances.add_mirror(message.from_user.id, iid, token)
+    except InstanceError as exc:
+        await wait.edit_text(f"❌ {esc(exc)}\n\nОтправьте токен ещё раз.", reply_markup=kb([b("Отмена", f"mir:{iid}")]))
+        return
+    await state.set_state(None)
+    await wait.edit_text(f"✅ Зеркало @{esc(info.username)} подключено, бот перезапускается.")
+    await mirrors_screen(message, app, iid)
+
+
+@router.callback_query(F.data.startswith("mird:"))
+async def mirror_delete(call: CallbackQuery, app: App) -> None:
+    _, iid, mid = call.data.split(":")
+    try:
+        name = await app.instances.remove_mirror(call.from_user.id, int(iid), int(mid))
+    except InstanceError as exc:
+        await call.answer(str(exc), show_alert=True)
+        return
+    await call.answer(f"Зеркало @{name} удалено")
+    await mirrors_screen(call, app, int(iid))
+
+
+@router.callback_query(F.data.startswith("mirp:"))
+async def mirror_promote(call: CallbackQuery, app: App) -> None:
+    _, iid, mid = call.data.split(":")
+    await call.answer("Переключаю…")
+    try:
+        info = await app.instances.promote_mirror(call.from_user.id, int(iid), int(mid))
+    except InstanceError as exc:
+        await call.message.answer(f"❌ {esc(exc)}")
+        return
+    await mirrors_screen(call, app, int(iid), f"⭐ Основной бот теперь @{esc(info.username)}.")
 
 
 # --- кошелёк --------------------------------------------------------------------

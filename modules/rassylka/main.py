@@ -36,13 +36,19 @@ async def main():
     if PROXY_URL:
         logger.info(f"Работаю через прокси {PROXY_URL}")
 
-    bot = Bot(
-        token=BOT_TOKEN,
-        session=session,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-    )
+    default = DefaultBotProperties(parse_mode=ParseMode.HTML)
+    mirrors = None
+    if IN_PLATFORM:
+        import baksi_mirrors  # зеркала: несколько токенов - один бот с общей базой
+        bots = baksi_mirrors.create(BOT_TOKEN, session=session, default=default)
+        bot = bots[0]
+    else:
+        bot = Bot(token=BOT_TOKEN, session=session, default=default)
+        bots = [bot]
 
     dp = Dispatcher()
+    if IN_PLATFORM:
+        mirrors = await baksi_mirrors.setup(dp, bots)
 
     captcha = None
     if IN_PLATFORM:
@@ -71,9 +77,12 @@ async def main():
     logger.info("Бот запущен!")
 
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        await dp.start_polling(*(mirrors.polling_bots() if mirrors else bots),
+                               allowed_updates=dp.resolve_used_update_types())
     finally:
         scheduler_task.cancel()
+        if mirrors:
+            await mirrors.close()
         if captcha:
             await captcha.close()
         try:

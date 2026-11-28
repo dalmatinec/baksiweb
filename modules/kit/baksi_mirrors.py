@@ -115,6 +115,49 @@ def people_mirrors_on() -> bool:
     return bool(p) and bool(p.get("settings", {}).get("user_mirrors", True))
 
 
+MIRROR_TEXT = ("🪞 <b>Своё зеркало бота</b>\n"
+               "Создайте личную копию этого бота: то же меню, всё то же самое. Даже если основной бот заблокируют, "
+               "через своё зеркало вы не потеряетесь и всё продолжит работать.\n\n"
+               "Нажмите «⚡️ Создать зеркало», а в окне Telegram - «Создать». Имя и адрес уже заполнены.")
+MIRROR_HAVE = ("🪞 <b>Ваше зеркало: @{username}</b>\n"
+               "Откройте его и нажмите «Старт». Если основной бот заблокируют, в зеркале всё продолжит работать.")
+
+
+def offer_available() -> bool:
+    """Можно ли сейчас показывать людям «Создать зеркало» (разрешено владельцем, бот оплачен, хаб умеет)."""
+    p = _platform()
+    return people_mirrors_on() and bool(p.get("paid")) and bool(p.get("quick")) and bool(p.get("hub"))
+
+
+def menu_label(user_id: int) -> str:
+    """Подпись кнопки в главном меню модуля."""
+    return "🪞 Моё зеркало" if (_platform().get("user_mirrors") or {}).get(str(user_id)) else "🪞 Создать зеркало"
+
+
+def offer(user_id: int) -> dict:
+    """Экран «своё зеркало» для человека: текст и кнопка (ссылка на окно создания Telegram или на готовое зеркало).
+    Открыли экран создания - платформа запоминает, что следующий созданный человеком бот - его зеркало."""
+    from baksi_kit import emit, ui_text
+    p = _platform()
+    if not people_mirrors_on():
+        return {"text": ui_text("mirror_off", "Владелец бота выключил создание зеркал."), "url": None}
+    if not p.get("paid"):
+        return {"text": "Зеркала появятся, когда владелец оплатит бота.", "url": None}
+    if not p.get("quick") or not p.get("hub"):
+        return {"text": "Создание зеркал сейчас недоступно, попробуйте позже.", "url": None}
+    have = (p.get("user_mirrors") or {}).get(str(user_id))
+    if have:
+        return {"text": ui_text("mirror_have", MIRROR_HAVE).replace("{username}", have),
+                "url": f"https://t.me/{have}", "button": f"Открыть @{have}"}
+    main = p.get("bot") or {}
+    name = (main.get("name") or "Bot")[:64]
+    username = suggest_username(main.get("username") or "mirror")
+    emit("mirror_request", user_id=user_id)
+    from urllib.parse import quote
+    return {"text": ui_text("mirror_create", MIRROR_TEXT),
+            "url": f"https://t.me/newbot/{p['hub']}/{username}?name={quote(name)}", "button": "⚡️ Создать зеркало"}
+
+
 def _with_mirror_command(method: Any) -> Any:
     """В меню команд бота - «/mirror», если владелец разрешил людям создавать зеркала."""
     if not people_mirrors_on() or any(c.command == "mirror" for c in method.commands):
@@ -793,30 +836,10 @@ class Hub:
 
     # --- /mirror: личное зеркало для человека из бота -----------------------------------
     def _mirror_reply(self, uid: int) -> tuple[str, Any]:
-        from baksi_kit import btn, emit, kb, ui_text
-        p = _platform()
-        main = p.get("bot") or {}
-        if not people_mirrors_on():
-            return ui_text("mirror_off", "Владелец бота выключил создание зеркал."), None
-        if not p.get("paid"):
-            return "Зеркала появятся, когда владелец оплатит бота.", None
-        if not p.get("quick") or not p.get("hub"):
-            return "Создание зеркал сейчас недоступно, попробуйте позже.", None
-        have = (p.get("user_mirrors") or {}).get(str(uid))
-        if have:
-            return (f"🪞 Ваше зеркало: @{have}\nОткройте его и нажмите «Старт». Если основной бот заблокируют, "
-                    "в зеркале всё продолжит работать.",
-                    kb([[btn(f"Открыть @{have}", url=f"https://t.me/{have}", style="success")]]))
-        name = (main.get("name") or "Bot")[:64]
-        username = suggest_username(main.get("username") or "mirror")
-        emit("mirror_request", user_id=uid)
-        from urllib.parse import quote
-        url = f"https://t.me/newbot/{p['hub']}/{username}?name={quote(name)}"
-        text = ui_text("mirror_create",
-                       "🪞 <b>Своё зеркало бота</b>\nЭто ваша личная копия этого бота: то же меню, всё то же самое. "
-                       "Если основной бот заблокируют, вы не потеряетесь - зеркало продолжит работать.\n\n"
-                       "Нажмите кнопку и в окне Telegram - «Создать». Имя и адрес уже заполнены.")
-        return text, kb([[btn("⚡️ Создать зеркало", url=url, style="success")]])
+        from baksi_kit import btn, kb
+        o = offer(uid)
+        markup = kb([[btn(o["button"], url=o["url"], style="success")]]) if o.get("url") else None
+        return o["text"], markup
 
     async def mirror_command(self, message: Message) -> None:
         text, markup = self._mirror_reply(message.from_user.id)

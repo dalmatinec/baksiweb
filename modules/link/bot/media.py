@@ -184,7 +184,7 @@ class MediaStore:
             raise MediaError(f"Файл весит {len(data) / 1048576:.1f} МБ, а можно не больше {limit / 1048576:.0f} МБ.")
         sha = hashlib.sha256(data).hexdigest()
         async with self._save_lock:
-            return await self._store(sha, data, kind, ext, file_id, reusable, bot.id)
+            return await self._store(sha, data, kind, ext, file_id, reusable, getattr(bot, "id", None))
 
     async def _store(self, sha: str, data: bytes, kind: str, ext: str, file_id: str, reusable: bool,
                      bid: int | None = None) -> int:

@@ -345,6 +345,16 @@ class PeopleMirrors(unittest.IsolatedAsyncioTestCase):
         text, markup = self.hub._mirror_reply(501)
         self.assertIn("@people_bot", text)
 
+    async def test_menu_button_availability(self):
+        self.assertTrue(baksi_mirrors.offer_available())
+        self.assertEqual(baksi_mirrors.menu_label(501), "🪞 Создать зеркало")
+        self.set_platform(user_mirrors={"501": "people_bot"})
+        self.assertEqual(baksi_mirrors.menu_label(501), "🪞 Моё зеркало")
+        self.assertIn("@people_bot", baksi_mirrors.offer(501)["text"])
+        for off in ({"paid": False}, {"quick": False}, {"settings": {"user_mirrors": False}}):
+            self.set_platform(**{"paid": True, "quick": True, "settings": {}, **off})
+            self.assertFalse(baksi_mirrors.offer_available(), off)
+
     async def test_ready_notice_once(self):
         self.world.started[111].add(501)
         self.set_platform(user_mirrors={"501": "people_bot"})

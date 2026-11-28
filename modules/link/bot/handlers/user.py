@@ -11,7 +11,7 @@ from aiogram import F, Router
 from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
-from aiogram.types import CallbackQuery, Message, User
+from aiogram.types import CallbackQuery, InlineKeyboardButton, Message, User
 
 from ..app import App
 from ..richtext import html_to_plain
@@ -22,6 +22,17 @@ from ..ui import current_of, fill, markup, menu_rows, minutes_text, safe_delete,
 router = Router(name="user")
 router.message.filter(F.chat.type == "private")
 
+try:  # под платформой: «Создать зеркало» - всегда последней кнопкой главного меню
+    import baksi_mirrors
+except ImportError:
+    baksi_mirrors = None
+
+
+def mirror_row(user_id: int) -> list[InlineKeyboardButton]:
+    if baksi_mirrors is None or not baksi_mirrors.offer_available():
+        return []
+    return [InlineKeyboardButton(text=baksi_mirrors.menu_label(user_id), callback_data="mir")]
+
 
 def home(app: App, user: User) -> tuple[str, int | None, object]:
     store = app.store
@@ -30,7 +41,22 @@ def home(app: App, user: User) -> tuple[str, int | None, object]:
     rows = menu_rows(store)
     if not rows:
         html = f"{html}\n\n{store.text('empty_menu').html}".strip()
-    return html, text.media_id, markup(rows)
+    return html, text.media_id, markup(rows + [mirror_row(user.id)])
+
+
+@router.callback_query(F.data == "mir")
+async def cb_mirror(call: CallbackQuery, app: App) -> None:
+    """Отдельный экран «Своё зеркало»: зачем оно, кнопка создания (окно Telegram) и «Назад»."""
+    await call.answer()
+    if baksi_mirrors is None:
+        return
+    o = baksi_mirrors.offer(call.from_user.id)
+    rows = []
+    if o.get("url"):
+        rows.append([InlineKeyboardButton(text=o["button"], url=o["url"], style="success")])
+    rows.append([sys_button(app.store, "back", cb="m")])
+    await show(app, call.from_user.id, call.message.chat.id, o["text"], None, markup(rows),
+               current=current_of(call.message))
 
 
 @router.message(CommandStart())

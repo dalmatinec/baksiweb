@@ -39,7 +39,8 @@ from aiogram.filters import Command
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter,
                                 TelegramUnauthorizedError)
-from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, Message, MessageId, Update
+from aiogram.types import (BotCommand, BufferedInputFile, CallbackQuery, InputProfilePhotoStatic, Message,
+                           MessageId, Update)
 
 log = logging.getLogger("baksi_mirrors")
 
@@ -290,6 +291,7 @@ class Hub:
                     PRIMARY KEY (username, user_id));
                 CREATE TABLE IF NOT EXISTS ready_sent (user_id INTEGER NOT NULL, username TEXT NOT NULL,
                     PRIMARY KEY (user_id, username));
+                CREATE TABLE IF NOT EXISTS profiled (bot_id INTEGER PRIMARY KEY, key TEXT NOT NULL);
             """)
             for uid, bid, at in self.db.execute("SELECT user_id, bot_id, at FROM links"):
                 self.links.setdefault(uid, {})[bid] = float(at)
@@ -339,8 +341,49 @@ class Hub:
         live = self.alive()
         for b in live[1:]:
             self._start_polling(b)
-        if len(live) > 1:  # у уже созданных зеркал убрать из меню команды владельца
-            self.tasks.append(asyncio.create_task(self.mirror_commands(live[1:])))
+        if len(live) > 1:  # у уже созданных зеркал: меню без команд владельца, фото и описание как у основного
+            self.tasks.append(asyncio.create_task(self.mirror_setup(live[1:])))
+
+    async def mirror_setup(self, bots: list[MBot]) -> None:
+        await self.mirror_commands(bots)
+        await self.mirror_profile(bots)
+
+    async def mirror_profile(self, bots: list[MBot]) -> None:
+        """Зеркало выглядит как основной: та же аватарка, описание («что умеет бот») и короткое описание.
+        Ставится один раз и заново - только если у основного что-то поменялось."""
+        if self.main_down or self.db is None or not bots:
+            return
+        import hashlib
+        main = self.bots[0]
+        try:
+            desc = (await Bot.__call__(main, M.GetMyDescription())).description or ""
+            short = (await Bot.__call__(main, M.GetMyShortDescription())).short_description or ""
+            photos = await Bot.__call__(main, M.GetUserProfilePhotos(user_id=main.id, limit=1))
+        except Exception:  # noqa: BLE001 - сеть: в другой раз
+            return
+        photo = photos.photos[0][-1] if photos.total_count and photos.photos else None
+        key = hashlib.sha1(f"{desc}\0{short}\0{photo.file_unique_id if photo else ''}".encode()).hexdigest()
+        data: bytes | None = None
+        for b in bots:
+            row = self.db.execute("SELECT key FROM profiled WHERE bot_id = ?", (b.id,)).fetchone()
+            if row and row[0] == key:
+                continue
+            try:
+                if desc:
+                    await Bot.__call__(b, M.SetMyDescription(description=desc))
+                if short:
+                    await Bot.__call__(b, M.SetMyShortDescription(short_description=short))
+                if photo:
+                    if data is None:
+                        data = (await Bot.download(main, photo.file_id)).read()
+                    await Bot.__call__(b, M.SetMyProfilePhoto(
+                        photo=InputProfilePhotoStatic(photo=BufferedInputFile(data, filename="photo.jpg"))))
+                self.db.execute("INSERT OR REPLACE INTO profiled(bot_id, key) VALUES (?, ?)", (b.id, key))
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+            except Exception as e:  # noqa: BLE001 - у этого зеркала не вышло, у остальных попробуем
+                log.info("Зеркало %s: фото/описание не поставились: %s", b.id, e)
+            await asyncio.sleep(0.3)
 
     async def mirror_commands(self, bots: list[MBot]) -> None:
         """Меню команд зеркала: пользовательские команды основного (обычно /start) и /mirror, без /admin и прочих
@@ -849,6 +892,7 @@ class Hub:
         if self.db is None:
             return b
         await self.mirror_commands([b])
+        self.tasks.append(asyncio.create_task(self.mirror_profile([b])))
         self._start_polling(b)
         log.info("Зеркало %s подключено на ходу", b.id)
         return b

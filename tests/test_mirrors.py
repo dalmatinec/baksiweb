@@ -106,6 +106,26 @@ class World(BaseSession):
             return True
         if isinstance(method, M.GetMyCommands):
             return self.commands.get(bot.id, [])
+        if isinstance(method, M.GetMyDescription):
+            from aiogram.types import BotDescription
+            return BotDescription(description="Магазин цифровых услуг" if bot.id == 111 else "")
+        if isinstance(method, M.GetMyShortDescription):
+            from aiogram.types import BotShortDescription
+            return BotShortDescription(short_description="Коротко" if bot.id == 111 else "")
+        if isinstance(method, M.GetUserProfilePhotos):
+            from aiogram.types import UserProfilePhotos
+            if bot.id != 111:
+                return UserProfilePhotos(total_count=0, photos=[])
+            fid = self.avatar = getattr(self, "avatar", None) or self.new_file(111, b"AVATAR")
+            return UserProfilePhotos(total_count=1, photos=[[PhotoSize(file_id=fid, file_unique_id="ava", width=1, height=1)]])
+        if isinstance(method, (M.SetMyDescription, M.SetMyShortDescription)):
+            self.profile = getattr(self, "profile", {})
+            self.profile.setdefault(bot.id, {})[type(method).__name__] = method.model_dump()
+            return True
+        if isinstance(method, M.SetMyProfilePhoto):
+            self.profile = getattr(self, "profile", {})
+            self.profile.setdefault(bot.id, {})["photo"] = method.photo.photo.data
+            return True
         if isinstance(method, M.GetUpdates):
             import asyncio
             await asyncio.sleep(0.05)
@@ -322,6 +342,16 @@ class PeopleMirrors(unittest.IsolatedAsyncioTestCase):
             self.hub.report_used(every=0)
         self.assertIn('"mirror_seen"', out.getvalue())
         self.assertIn("222", out.getvalue())
+
+    async def test_mirror_gets_main_profile_once(self):
+        b = await self.hub.add_bot(MIRROR)
+        await self.hub.mirror_profile([b])
+        p = self.world.profile[222]
+        self.assertEqual(p["SetMyDescription"]["description"], "Магазин цифровых услуг")
+        self.assertEqual(p["photo"], b"AVATAR")
+        self.world.profile[222] = {}
+        await self.hub.mirror_profile([b])  # ничего не поменялось - повторно не ставим
+        self.assertEqual(self.world.profile[222], {})
 
     async def main_commands(self):
         await self.bots[0].set_my_commands([BotCommand(command="start", description="s"),

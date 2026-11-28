@@ -343,7 +343,7 @@ async def bot_card(target: Message | CallbackQuery, app: App, instance_id: int, 
         sub = f"до {fmt_date(v['expires_at'])}"
     lines = [f"<b>{esc(v['title'])}</b> · {name}",
              f"{STATUS_EMOJI.get(v['status'], '•')} {esc(v['status_text'])}" +
-             (f": {esc(v['status_note'])}" if v["status_note"] and v["status"] != "running" else ""),
+             (f": {esc(v['status_note'])}" if v["status_note"] and v["status"] not in ("running", "setup") else ""),
              f"📅 Подписка: {sub}"]
     if not v["forever"] and not v["trial"]:
         lines.append(f"🔄 Автопродление: {'вкл' if v['auto_renew'] else 'выкл'}"

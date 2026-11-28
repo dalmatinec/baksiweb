@@ -180,6 +180,8 @@ MIGRATIONS: list[str] = [
     """,
     # 4: зеркала, созданные людьми бота (/mirror в самом боте); NULL - добавил владелец
     "ALTER TABLE mirrors ADD COLUMN created_by INTEGER",
+    # 5: когда зеркалом последний раз пользовались люди (неиспользуемые личные зеркала удаляются через 15 дней)
+    "ALTER TABLE mirrors ADD COLUMN last_used_at INTEGER",
 ]
 
 

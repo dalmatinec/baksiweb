@@ -98,6 +98,7 @@ async def cleanup_loop(app: App) -> None:
             await app.db.run("DELETE FROM login_tokens WHERE expires_at < ?", ts)
             await app.db.run("DELETE FROM reminders WHERE expires_at < ?", ts - 86400)
             await app.db.run("DELETE FROM audit WHERE created_at < ?", ts - 180 * 86400)
+            await app.instances.cleanup_mirrors()  # нерабочие и неиспользуемые 15 дней зеркала
             cutoff = ts - app.cfg.purge_after_days * 86400
             rows = await app.db.all(
                 "SELECT id FROM instances WHERE (deleted_at IS NOT NULL AND deleted_at < ?) "

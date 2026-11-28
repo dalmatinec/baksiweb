@@ -327,7 +327,8 @@ class SupervisorTests(Base):
             # зеркало снесли: бот работает без него
             await instances.on_event(iid, {"event": "bot_bad", "bot_id": 222222})
             self.assertEqual(await self.db.value("SELECT bad FROM mirrors WHERE bot_id = 222222"), 1)
-            self.assertTrue(await env_line("env - - - 333333"), sup.logs(iid))
+            # отключается на ходу: токена больше нет в файле, перезапуска не нужно
+            self.assertEqual(json.loads((data / "mirror_tokens.json").read_text())["tokens"], [])
             # «сделать основным»: прежний основной становится зеркалом
             await instances.add_mirror(10, iid, tok(444444))
             mid = await self.db.value("SELECT id FROM mirrors WHERE bot_id = 444444")
@@ -348,6 +349,27 @@ class SupervisorTests(Base):
             await instances.set_people_mirrors(10, iid, False)
             with self.assertRaises(InstanceError):
                 await instances.add_mirror(None, iid, tok(666666), created_by=888)
+            # чистка: нерабочие и личные без нажатий 15 дней удаляются, запасные владельца остаются
+            told = []
+
+            async def fake_tell(token_enc, chat_id, text):
+                told.append((chat_id, text))
+            instances._tell = fake_tell
+            old = int(time.time()) - 16 * 86400
+            await self.db.run("UPDATE mirrors SET created_at = ?", old)
+            await instances.on_event(iid, {"event": "mirror_seen", "bot_ids": []})
+            stats = await instances.cleanup_mirrors()
+            self.assertEqual(stats, {"bad": 1, "unused": 1})
+            left = [r["bot_id"] for r in await self.db.all("SELECT bot_id FROM mirrors ORDER BY bot_id")]
+            self.assertEqual(left, [333333], "запасное зеркало владельца не удаляется")
+            self.assertEqual(told[0][0], 777)
+            self.assertIn("/mirror", told[0][1])
+            # пользовались недавно - не удаляем
+            await instances.set_people_mirrors(10, iid, True)
+            await instances.add_mirror(None, iid, tok(666666), created_by=888)
+            await self.db.run("UPDATE mirrors SET created_at = ? WHERE bot_id = 666666", old)
+            await instances.on_event(iid, {"event": "mirror_seen", "bot_ids": [666666]})
+            self.assertEqual((await instances.cleanup_mirrors())["unused"], 0)
         finally:
             inst_mod.check_token = orig
             await sup.shutdown()

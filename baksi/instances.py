@@ -17,6 +17,7 @@ from .notify import Notifier
 from .supervisor import Supervisor
 from .tg import BotInfo, NetworkError, TokenError, check_token
 
+UNUSED_MIRROR_DAYS = 15  # личное зеркало без единого нажатия столько дней - удаляется
 MAX_MIRRORS = 300  # зеркал у одного бота: все в одном процессе, но каждое - своё соединение с Telegram
 log = logging.getLogger("baksi.instances")
 
@@ -202,6 +203,50 @@ class Instances:
         self.sup.poke()
         return info
 
+    async def cleanup_mirrors(self) -> dict[str, int]:
+        """Удалить нерабочие зеркала (Telegram отклонил токен) и личные зеркала людей, которыми не пользовались
+        UNUSED_MIRROR_DAYS дней. Зеркала владельца не трогаем, пока они рабочие: это запас на случай сноса основного.
+        Боты отключают удалённые зеркала на ходу, без перезапуска."""
+        ts = now()
+        rows = await self.db.all(
+            "SELECT m.*, i.token_enc AS main_token, i.token_bad AS main_bad, i.bot_username AS main_username "
+            "FROM mirrors m JOIN instances i ON i.id = m.instance_id "
+            "WHERE m.bad = 1 OR (m.created_by IS NOT NULL AND COALESCE(m.last_used_at, m.created_at) < ?)",
+            ts - UNUSED_MIRROR_DAYS * 86400)
+        stats = {"bad": 0, "unused": 0}
+        touched: set[int] = set()
+        for m in rows:
+            await self.db.run("DELETE FROM mirrors WHERE id = ?", m["id"])
+            touched.add(m["instance_id"])
+            if m["bad"]:
+                stats["bad"] += 1
+                continue
+            stats["unused"] += 1
+            if m["main_token"] and not m["main_bad"]:  # человеку - через основной бот, где он точно есть
+                await self._tell(m["main_token"], m["created_by"],
+                                 f"🪞 Ваше зеркало @{m['username']} отключено: им не пользовались "
+                                 f"{UNUSED_MIRROR_DAYS} дней. Нужно снова - отправьте /mirror.")
+        for iid in touched:
+            await self.sup.sync_mirrors(iid)
+        if rows:
+            log.info("Чистка зеркал: нерабочих %s, неиспользуемых %s", stats["bad"], stats["unused"])
+            await self.db.audit(None, "mirror.cleanup", "", json.dumps(stats))
+        return stats
+
+    async def _tell(self, token_enc: str, chat_id: int, text: str) -> None:
+        token = self.vault.decrypt(token_enc)
+        if not token:
+            return
+        from aiogram import Bot
+        from .tg import make_session
+        bot = Bot(token, session=make_session(self.cfg.proxy_url))
+        try:
+            await bot.send_message(chat_id, text)
+        except Exception as exc:  # noqa: BLE001 - заблокировал бота или сеть: не страшно
+            log.info("Не удалось сообщить %s: %s", chat_id, exc)
+        finally:
+            await bot.session.close()
+
     async def set_people_mirrors(self, user_id: int | None, instance_id: int, on: bool) -> None:
         row = await self.get(instance_id, user_id)
         settings = json.loads(row["settings"] or "{}")
@@ -221,8 +266,7 @@ class Instances:
         m = await self._mirror(user_id, instance_id, mirror_id)
         await self.db.run("DELETE FROM mirrors WHERE id = ?", mirror_id)
         await self.db.audit(user_id, "mirror.remove", f"instance:{instance_id}", f"@{m['username']}")
-        await self.sup.sync_mirrors(instance_id)
-        await self.sup.restart(instance_id)
+        await self.sup.sync_mirrors(instance_id)  # бот отключит зеркало сам, без перезапуска
         return m["username"]
 
     async def promote_mirror(self, user_id: int | None, instance_id: int, mirror_id: int) -> BotInfo:
@@ -395,6 +439,12 @@ class Instances:
         if kind == "bot_bad":
             await self._bot_bad(row, int(event.get("bot_id") or 0))
             return
+        if kind == "mirror_seen":
+            ids = [int(x) for x in event.get("bot_ids") or [] if str(x).lstrip("-").isdigit()][:500]
+            if ids:
+                await self.db.run(f"UPDATE mirrors SET last_used_at = ? WHERE instance_id = ? AND bot_id IN "
+                                  f"({','.join('?' * len(ids))})", now(), instance_id, *ids)
+            return
         if kind == "mirror_request":  # человек из бота хочет личное зеркало: Telegram создаст его через хаб
             uid = int(event.get("user_id") or 0)
             if uid:
@@ -467,9 +517,11 @@ class Instances:
             await self.db.run("UPDATE mirrors SET bad = 1 WHERE id = ?", m["id"])
             if not m["created_by"]:  # про личные зеркала людей владельцу не пишем: их может быть много
                 self.notifier.send(row["user_id"], f"🪞 Telegram снёс зеркало @{m['username']} бота "
-                                                   f"@{row['bot_username']}. Бот работает дальше без него. Удалите "
-                                                   "зеркало в карточке бота или добавьте новое.")
+                                                   f"@{row['bot_username']}. Бот работает дальше без него, "
+                                                   "нерабочее зеркало удалится само. Можно добавить новое.")
             await self.sup.sync_mirrors(iid)
+            await self.db.audit(None, "bot_bad", f"instance:{iid}", str(bot_id))
+            return  # зеркало отключится на ходу, перезапуск не нужен
         await self.db.audit(None, "bot_bad", f"instance:{iid}", str(bot_id))
         self.sup.status_cache.pop(iid, None)
         asyncio.create_task(self.sup.restart(iid))  # перезапуск без мёртвого токена; не ждём - мы внутри чтения его вывода

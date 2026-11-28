@@ -571,7 +571,8 @@ async def mirrors_screen(target: Message | CallbackQuery, app: App, iid: int, no
         lines.append("Ваших зеркал пока нет.")
     lines += ["", f"👥 <b>Зеркала от людей</b>: {'вкл' if people_on else 'выкл'}, создано {len(people)}.",
               "Любой человек в боте может командой /mirror в 1 клик создать себе личное зеркало. Если основного "
-              "заблокируют, у каждого останется свой вход."]
+              "заблокируют, у каждого останется свой вход.",
+              "🧹 Нерабочие зеркала и личные зеркала без единого нажатия 15 дней удаляются сами."]
     rows: list[list] = []
     for m in mirrors:
         rows.append([b(f"⭐ Основным: @{m['username']}", f"mirp:{iid}:{m['id']}") if not m["bad"] else

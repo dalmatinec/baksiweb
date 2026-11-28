@@ -173,6 +173,7 @@ async def setup(dp, bots: list[MBot], db_path: Path | None = None) -> "Hub":
     for b in bots:
         b.mirror_hub = h
     dp.update.outer_middleware(_Middleware(h))
+    dp.startup.register(h.on_startup)
     _hub = h
     await h.check_tokens()
     if in_platform():
@@ -190,6 +191,8 @@ class Hub:
     def __init__(self, bots: list[MBot], db_path: Path, always_db: bool = False) -> None:
         self.dp: Any = None
         self.polling: dict[int, asyncio.Task] = {}
+        self.used: set[int] = set()       # через каких ботов писали люди с прошлого отчёта платформе
+        self._used_reported = time.monotonic()
         self._tokens_mtime = 0.0
         self.bots = bots
         self.by_id = {b.id: b for b in bots}
@@ -250,8 +253,35 @@ class Hub:
                 pass
 
     def polling_bots(self) -> list[MBot]:
-        """Кого опрашивать: живые боты (мёртвый токен в поллинге только забивал бы лог ошибками)."""
-        return self.alive() or self.bots[:1]
+        """Кого опрашивает сам модуль (dp.start_polling): только основной. Зеркала опрашивает kit своими задачами
+        (запускаются при старте диспетчера) - так зеркало можно добавить и убрать на ходу, без перезапуска."""
+        live = self.alive() or self.bots[:1]
+        if self.dp is None:
+            return live
+        return live[:1]
+
+    async def on_startup(self, **_: Any) -> None:
+        live = self.alive()
+        for b in live[1:]:
+            self._start_polling(b)
+
+    def _start_polling(self, b: MBot) -> None:
+        if self.dp is None or b.id in self.polling:
+            return
+        dp = self.dp
+        self.polling[b.id] = asyncio.create_task(dp._polling(
+            bot=b, handle_as_tasks=True, polling_timeout=10, allowed_updates=dp.resolve_used_update_types(),
+            **{"dispatcher": dp, "bots": self.bots, **dp.workflow_data}))
+
+    def remove_bot(self, b: MBot) -> None:
+        """Зеркало удалено платформой (не работает или им не пользуются): перестаём его опрашивать."""
+        task = self.polling.pop(b.id, None)
+        if task:
+            task.cancel()
+        if b in self.bots and b is not self.bots[0]:
+            self.bots.remove(b)
+        self.by_id.pop(b.id, None)
+        log.info("Зеркало %s отключено", b.id)
 
     # --- люди ---------------------------------------------------------------------
     def link(self, user_id: int, bot_id: int) -> None:
@@ -685,11 +715,25 @@ class Hub:
                     for t in tokens:
                         if t not in known:
                             await self.add_bot(t)
+                    wanted = set(tokens)
+                    for b in list(self.bots[1:]):
+                        if b.token not in wanted:
+                            self.remove_bot(b)
                 await self.tell_ready()
+                self.report_used()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - сторож не должен падать
                 log.exception("Зеркала: не удалось проверить новые")
+
+    def report_used(self, every: float = 600) -> None:
+        """Раз в 10 минут: каким зеркалом пользовались. Неиспользуемые 15 дней платформа удалит."""
+        if not self.used or time.monotonic() - self._used_reported < every:
+            return
+        self._used_reported = time.monotonic()
+        ids, self.used = sorted(self.used), set()
+        from baksi_kit import emit
+        emit("mirror_seen", bot_ids=ids)
 
     async def add_bot(self, token: str) -> MBot | None:
         main = self.bots[0]
@@ -714,11 +758,7 @@ class Hub:
                 await Bot.__call__(b, _with_mirror_command(M.SetMyCommands(commands=cmds)))
         except Exception:  # noqa: BLE001
             pass
-        if self.dp is not None:
-            dp = self.dp
-            self.polling[b.id] = asyncio.create_task(dp._polling(
-                bot=b, handle_as_tasks=True, polling_timeout=10, allowed_updates=dp.resolve_used_update_types(),
-                **{"dispatcher": dp, "bots": self.bots, **dp.workflow_data}))
+        self._start_polling(b)
         log.info("Зеркало %s подключено на ходу", b.id)
         return b
 
@@ -816,6 +856,8 @@ class _Middleware(BaseMiddleware):
         bot = data.get("bot")
         chat = data.get("event_chat")
         user = data.get("event_from_user")
+        if bot is not None and user is not None and not user.is_bot:
+            h.used.add(bot.id)
         if chat is not None and chat.type == "private" and user is not None and bot is not None:
             mcm = event.my_chat_member
             if mcm is not None and mcm.new_chat_member.status in ("kicked", "left"):

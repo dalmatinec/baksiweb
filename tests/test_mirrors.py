@@ -309,6 +309,20 @@ class PeopleMirrors(unittest.IsolatedAsyncioTestCase):
         self.assertIn(222, self.hub.polling)
         self.assertEqual([c.command for c in self.world.commands[222]], ["start", "mirror"])
 
+    async def test_mirror_removed_on_the_fly_and_usage_reported(self):
+        import contextlib
+        import io
+        b = await self.hub.add_bot(MIRROR)
+        self.hub.remove_bot(b)
+        self.assertEqual([x.id for x in self.hub.bots], [111])
+        self.assertNotIn(222, self.hub.polling)
+        self.hub.used.add(222)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.hub.report_used(every=0)
+        self.assertIn('"mirror_seen"', out.getvalue())
+        self.assertIn("222", out.getvalue())
+
     async def main_commands(self):
         await self.bots[0].set_my_commands([BotCommand(command="start", description="s")])
         self.assertEqual([c.command for c in self.world.commands[111]], ["start", "mirror"])

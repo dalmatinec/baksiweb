@@ -24,6 +24,7 @@ router.message.filter(F.chat.type == "private")
 
 try:  # под платформой: «Создать зеркало» - всегда последней кнопкой главного меню
     import baksi_mirrors
+    baksi_mirrors.set_back("◀️ Назад", "m")
 except ImportError:
     baksi_mirrors = None
 
@@ -50,16 +51,13 @@ async def cb_mirror(call: CallbackQuery, app: App) -> None:
     await call.answer()
     if baksi_mirrors is None:
         return
-    o = baksi_mirrors.offer(call.from_user.id)
-    text = o["text"]
-    if o.get("reason") and app.perms(call.from_user.id) is not None:  # админу - почему не работает
-        text += f"\n\n⚙️ <b>Видно только админам:</b> {o['reason']}"
-    rows = []
-    if o.get("url"):
-        rows.append([InlineKeyboardButton(text=o["button"], url=o["url"], style="success")])
-    rows.append([sys_button(app.store, "back", cb="m")])
-    await show(app, call.from_user.id, call.message.chat.id, text, None, markup(rows),
-               current=current_of(call.message))
+    hub = baksi_mirrors.hub()
+    if hub is None:
+        return
+    back = sys_button(app.store, "back", cb="m")
+    baksi_mirrors.set_back(back.text, "m")  # «Назад» на всех экранах зеркала - в главное меню
+    text, kb = await hub.screen(call.from_user.id, is_admin=app.perms(call.from_user.id) is not None)
+    await show(app, call.from_user.id, call.message.chat.id, text, None, kb, current=current_of(call.message))
 
 
 @router.message(CommandStart())

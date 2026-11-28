@@ -333,17 +333,17 @@ class PeopleMirrors(unittest.IsolatedAsyncioTestCase):
         import io
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            text, markup = self.hub._mirror_reply(501)
+            text, markup = await self.hub.screen(501)
         url = markup.inline_keyboard[0][0].url
         self.assertTrue(url.startswith("https://t.me/newbot/hubbot/shop_"), url)
         self.assertIn("name=Shop", url)
         self.assertIn('"mirror_request"', out.getvalue())
         self.set_platform(paid=False)
-        self.assertIn("скоро появятся", self.hub._mirror_reply(501)[0])
+        self.assertIn("скоро появятся", (await self.hub.screen(501))[0])
         self.set_platform(paid=True, settings={"user_mirrors": False})
-        self.assertIn("выключил", self.hub._mirror_reply(501)[0])
+        self.assertIn("выключил", (await self.hub.screen(501))[0])
         self.set_platform(settings={}, user_mirrors={"501": "people_bot"})
-        text, markup = self.hub._mirror_reply(501)
+        text, markup = await self.hub.screen(501)
         self.assertIn("@people_bot", text)
 
     async def test_menu_button_availability(self):
@@ -359,6 +359,48 @@ class PeopleMirrors(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(baksi_mirrors.offer(501).get("reason"), off)
         self.set_platform(paid=True, quick=True, settings={"user_mirrors": False})
         self.assertFalse(baksi_mirrors.offer_available())
+
+    async def test_my_mirror_screen_change_and_delete(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        baksi_mirrors.set_back("◀️ Назад", "m")
+        await self.hub.add_bot(MIRROR)
+        self.set_platform(user_mirrors={"501": "bot222"})  # World даёт ботам адрес bot<id>
+        text, markup = await self.hub.screen(501)
+        labels = [b.text for row in markup.inline_keyboard for b in row]
+        self.assertIn("Открыть @bot222", labels)
+        self.assertIn("🔑 Сменить токен", labels)
+        self.assertIn("🗑 Удалить", labels)
+        self.assertIn("◀️ Назад", labels)
+        # удалить: спросить, потом событие платформе и экран «удалено»
+        shown = []
+
+        class Msg:
+            async def edit_text(self, text, **k):
+                shown.append(text)
+
+            async def answer(self, text, **k):
+                shown.append(text)
+
+        async def ans(*a, **k):
+            pass
+        call = SimpleNamespace(from_user=SimpleNamespace(id=501), message=Msg(), answer=ans, data="kmir:del")
+        await self.hub.mirror_callback(call)
+        self.assertIn("Удалить зеркало @bot222?", shown[-1])
+        call.data = "kmir:delok"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            await self.hub.mirror_callback(call)
+        self.assertIn('"mirror_delete"', out.getvalue())
+        self.assertIn("удалено", shown[-1])
+        self.assertEqual(baksi_mirrors.menu_label(501), "🪞 Создать зеркало")
+        # бот удалили в @BotFather: экран сразу предлагает создать новое
+        self.hub.deleted_for.clear()
+        self.world.dead.add(222)
+        text, markup = await self.hub.screen(501)
+        self.assertIn("Своё зеркало", text)
+        self.assertIn(222, self.hub.bad)
 
     async def test_ready_notice_once(self):
         self.world.started[111].add(501)

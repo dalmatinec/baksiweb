@@ -370,6 +370,10 @@ class SupervisorTests(Base):
             await self.db.run("UPDATE mirrors SET created_at = ? WHERE bot_id = 666666", old)
             await instances.on_event(iid, {"event": "mirror_seen", "bot_ids": [666666]})
             self.assertEqual((await instances.cleanup_mirrors())["unused"], 0)
+            # человек сам удалил своё зеркало
+            await instances.on_event(iid, {"event": "mirror_delete", "user_id": 888})
+            self.assertIsNone(await self.db.value("SELECT 1 FROM mirrors WHERE created_by = 888"))
+            self.assertNotIn(tok(666666), json.loads((data / "mirror_tokens.json").read_text())["tokens"])
         finally:
             inst_mod.check_token = orig
             await sup.shutdown()

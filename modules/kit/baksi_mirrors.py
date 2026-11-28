@@ -90,6 +90,7 @@ class MBot(Bot):
     """aiogram Bot, который отдаёт запросы на маршрутизацию, если у бота есть зеркала."""
 
     mirror_hub: "Hub | None" = None
+    mirror_username: str = ""
 
     async def __call__(self, method, request_timeout=None):  # type: ignore[override]
         if isinstance(method, M.SetMyCommands) and method.scope is None:
@@ -138,9 +139,24 @@ def ready_to_create() -> bool:
     return people_mirrors_on() and bool(p.get("paid")) and bool(p.get("quick")) and bool(p.get("hub"))
 
 
+_back: tuple[str, str] | None = None  # кнопка «Назад» модуля на экранах зеркала (Линк: в главное меню)
+
+
+def set_back(text: str, callback_data: str) -> None:
+    global _back
+    _back = (text, callback_data)
+
+
+def my_mirror(user_id: int) -> str | None:
+    """Адрес личного зеркала человека (без только что удалённого)."""
+    if _hub is not None and user_id in _hub.deleted_for:
+        return None
+    return (_platform().get("user_mirrors") or {}).get(str(user_id))
+
+
 def menu_label(user_id: int) -> str:
     """Подпись кнопки в главном меню модуля."""
-    return "🪞 Моё зеркало" if (_platform().get("user_mirrors") or {}).get(str(user_id)) else "🪞 Создать зеркало"
+    return "🪞 Моё зеркало" if my_mirror(user_id) else "🪞 Создать зеркало"
 
 
 def offer(user_id: int) -> dict:
@@ -159,7 +175,7 @@ def offer(user_id: int) -> dict:
                 "reason": f"У хаб-бота платформы @{p.get('hub') or '?'} не включён режим управления ботами в "
                           "@BotFather. Включает администрация платформы: @BotFather → Open → хаб-бот → Settings → "
                           "Bot Management."}
-    have = (p.get("user_mirrors") or {}).get(str(user_id))
+    have = my_mirror(user_id)
     if have:
         return {"text": ui_text("mirror_have", MIRROR_HAVE).replace("{username}", have),
                 "url": f"https://t.me/{have}", "button": f"Открыть @{have}"}
@@ -236,7 +252,7 @@ async def setup(dp, bots: list[MBot], db_path: Path | None = None) -> "Hub":
     if in_platform():
         # прямо на диспетчере: срабатывает раньше роутеров модуля (у Экспресса «любое сообщение - в группу»)
         dp.message.register(h.mirror_command, Command("mirror"), F.chat.type == "private")
-        dp.callback_query.register(h.mirror_callback, F.data == "kmir:new")
+        dp.callback_query.register(h.mirror_callback, F.data.startswith("kmir:"))
         h.tasks.append(asyncio.create_task(h.watch()))
     announce = os.environ.get("BAKSI_ANNOUNCE", "").strip().lstrip("@")
     if announce and len(h.bots) > 1:
@@ -249,6 +265,7 @@ class Hub:
         self.dp: Any = None
         self.polling: dict[int, asyncio.Task] = {}
         self.used: set[int] = set()       # через каких ботов писали люди с прошлого отчёта платформе
+        self.deleted_for: set[int] = set()  # люди, только что удалившие своё зеркало
         self._used_reported = time.monotonic()
         self._tokens_mtime = 0.0
         self.bots = bots
@@ -301,7 +318,8 @@ class Hub:
             return
         for i, b in enumerate(self.bots):
             try:
-                await Bot.__call__(b, M.GetMe())
+                me = await Bot.__call__(b, M.GetMe())
+                b.mirror_username = (me.username or "").lower()
                 if i:  # у зеркала мог остаться вебхук от прежнего хозяина: тогда поллинг не получит ничего
                     await Bot.__call__(b, M.DeleteWebhook(drop_pending_updates=False))
             except TelegramUnauthorizedError:
@@ -817,7 +835,8 @@ class Hub:
         b = MBot(token, session=main.session, default=main.default)
         b.mirror_hub = self
         try:
-            await Bot.__call__(b, M.GetMe())
+            me = await Bot.__call__(b, M.GetMe())
+            b.mirror_username = (me.username or "").lower()
             await Bot.__call__(b, M.DeleteWebhook(drop_pending_updates=False))
         except TelegramUnauthorizedError:
             self.mark_bad(b)
@@ -843,6 +862,7 @@ class Hub:
         from baksi_kit import btn, kb, ui_text
         for uid_s, username in mine.items():
             uid = int(uid_s)
+            self.deleted_for.discard(uid)  # зеркало есть (создано заново)
             if self.db.execute("SELECT 1 FROM ready_sent WHERE user_id = ? AND username = ?",
                                (uid, username)).fetchone():
                 continue
@@ -864,20 +884,86 @@ class Hub:
                 log.info("Человеку %s сообщено о его зеркале @%s", uid, username)
 
     # --- /mirror: личное зеркало для человека из бота -----------------------------------
-    def _mirror_reply(self, uid: int) -> tuple[str, Any]:
+    async def alive_mirror(self, uid: int) -> str | None:
+        """Зеркало человека, если оно правда работает. Удалил бота в @BotFather - токен не принят, считаем, что
+        зеркала нет (платформа удалит его из списка), и сразу предлагаем создать новое."""
+        have = my_mirror(uid)
+        if not have:
+            return None
+        bot = next((b for b in self.bots[1:] if getattr(b, "mirror_username", "") == have.lower()), None)
+        if bot is None:
+            return have  # только что создано и ещё подключается
+        if bot.id in self.bad:
+            return None
+        try:
+            await Bot.__call__(bot, M.GetMe(), 10)
+        except TelegramUnauthorizedError:
+            self.mark_bad(bot)
+            return None
+        except Exception:  # noqa: BLE001 - сеть: показываем как есть
+            pass
+        return have
+
+    async def screen(self, uid: int, is_admin: bool = False) -> tuple[str, Any]:
+        """Экран «своё зеркало»: создать, или открыть / сменить / удалить своё. Одинаков во всех ботах."""
         from baksi_kit import btn, kb
+        have = await self.alive_mirror(uid)
+        if not have and my_mirror(uid):
+            self.deleted_for.add(uid)  # бот удалён в @BotFather: показываем «создать», платформа почистит список
         o = offer(uid)
-        markup = kb([[btn(o["button"], url=o["url"], style="success")]]) if o.get("url") else None
-        return o["text"], markup
+        text = o["text"]
+        if o.get("reason") and is_admin:
+            text += f"\n\n⚙️ <b>Видно только админам:</b> {o['reason']}"
+        rows: list[list] = []
+        if o.get("url"):
+            rows.append([btn(o["button"], url=o["url"], style="success")])
+        if have and o.get("url"):
+            rows.append([btn("🔑 Сменить токен", "kmir:swap"), btn("🗑 Удалить", "kmir:del", style="danger")])
+        if _back:
+            rows.append([btn(_back[0], _back[1])])
+        return text, (kb(rows) if rows else None)
+
+    async def _show(self, call: CallbackQuery, text: str, markup: Any) -> None:
+        try:
+            await call.message.edit_text(text, reply_markup=markup, parse_mode="HTML",
+                                         link_preview_options={"is_disabled": True})
+        except TelegramBadRequest as e:
+            if "not modified" in _err(e):
+                return
+            await call.message.answer(text, reply_markup=markup, parse_mode="HTML")  # было сообщение с картинкой
 
     async def mirror_command(self, message: Message) -> None:
-        text, markup = self._mirror_reply(message.from_user.id)
+        text, markup = await self.screen(message.from_user.id)
         await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
     async def mirror_callback(self, call: CallbackQuery) -> None:
-        text, markup = self._mirror_reply(call.from_user.id)
-        await call.message.answer(text, reply_markup=markup, parse_mode="HTML")
-        await call.answer()
+        """kmir:new / kmir:show - экран; kmir:del - спросить; kmir:delok - удалить; kmir:swap - заменить новым."""
+        from baksi_kit import btn, emit, kb
+        uid = call.from_user.id
+        action = call.data.split(":", 1)[1]
+        have = my_mirror(uid)
+        if action == "del" and have:
+            await call.answer()
+            rows = [[btn("🗑 Да, удалить", "kmir:delok", style="danger"), btn("Отмена", "kmir:show")]]
+            await self._show(call, f"Удалить зеркало @{have}?\nОно перестанет отвечать. Создать новое можно в любой "
+                                   "момент.", kb(rows))
+            return
+        if action in ("delok", "swap") and have:
+            emit("mirror_delete", user_id=uid)
+            self.deleted_for.add(uid)
+            if action == "delok":
+                await call.answer("Зеркало удалено")
+                rows = [[btn("⚡️ Создать новое", "kmir:show", style="success")]]
+                if _back:
+                    rows.append([btn(_back[0], _back[1])])
+                await self._show(call, f"🗑 Зеркало @{have} удалено.\nСам бот остался в вашем Telegram: удалить его "
+                                       "совсем можно в @BotFather.", kb(rows))
+                return
+            await call.answer("Создайте новое зеркало")
+        else:
+            await call.answer()
+        text, markup = await self.screen(uid)
+        await self._show(call, text, markup)
 
     async def close(self) -> None:
         for t in [*self.tasks, *self.polling.values()]:

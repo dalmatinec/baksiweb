@@ -445,6 +445,16 @@ class Instances:
                 await self.db.run(f"UPDATE mirrors SET last_used_at = ? WHERE instance_id = ? AND bot_id IN "
                                   f"({','.join('?' * len(ids))})", now(), instance_id, *ids)
             return
+        if kind == "mirror_delete":  # человек удалил своё личное зеркало (или меняет его на новое)
+            uid = int(event.get("user_id") or 0)
+            gone = await self.db.all("SELECT username FROM mirrors WHERE instance_id = ? AND created_by = ?",
+                                     instance_id, uid) if uid else []
+            if gone:
+                await self.db.run("DELETE FROM mirrors WHERE instance_id = ? AND created_by = ?", instance_id, uid)
+                await self.db.audit(uid, "mirror.remove", f"instance:{instance_id}",
+                                    ", ".join("@" + g["username"] for g in gone) + " (сам)")
+                await self.sup.sync_mirrors(instance_id)
+            return
         if kind == "mirror_request":  # человек из бота хочет личное зеркало: Telegram создаст его через хаб
             uid = int(event.get("user_id") or 0)
             if uid:

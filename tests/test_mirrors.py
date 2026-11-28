@@ -351,9 +351,13 @@ class PeopleMirrors(unittest.IsolatedAsyncioTestCase):
         self.set_platform(user_mirrors={"501": "people_bot"})
         self.assertEqual(baksi_mirrors.menu_label(501), "🪞 Моё зеркало")
         self.assertIn("@people_bot", baksi_mirrors.offer(501)["text"])
-        for off in ({"paid": False}, {"quick": False}, {"settings": {"user_mirrors": False}}):
-            self.set_platform(**{"paid": True, "quick": True, "settings": {}, **off})
-            self.assertFalse(baksi_mirrors.offer_available(), off)
+        for off in ({"paid": False}, {"quick": False}):  # кнопка есть, экран объясняет, почему пока нельзя
+            self.set_platform(**{"paid": True, "quick": True, "settings": {}, "user_mirrors": {}, **off})
+            self.assertTrue(baksi_mirrors.offer_available(), off)
+            self.assertFalse(baksi_mirrors.ready_to_create(), off)
+            self.assertTrue(baksi_mirrors.offer(501).get("reason"), off)
+        self.set_platform(paid=True, quick=True, settings={"user_mirrors": False})
+        self.assertFalse(baksi_mirrors.offer_available())
 
     async def test_ready_notice_once(self):
         self.world.started[111].add(501)

@@ -51,11 +51,14 @@ async def cb_mirror(call: CallbackQuery, app: App) -> None:
     if baksi_mirrors is None:
         return
     o = baksi_mirrors.offer(call.from_user.id)
+    text = o["text"]
+    if o.get("reason") and app.perms(call.from_user.id) is not None:  # админу - почему не работает
+        text += f"\n\n⚙️ <b>Видно только админам:</b> {o['reason']}"
     rows = []
     if o.get("url"):
         rows.append([InlineKeyboardButton(text=o["button"], url=o["url"], style="success")])
     rows.append([sys_button(app.store, "back", cb="m")])
-    await show(app, call.from_user.id, call.message.chat.id, o["text"], None, markup(rows),
+    await show(app, call.from_user.id, call.message.chat.id, text, None, markup(rows),
                current=current_of(call.message))
 
 

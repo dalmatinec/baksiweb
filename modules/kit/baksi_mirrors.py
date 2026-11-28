@@ -124,7 +124,12 @@ MIRROR_HAVE = ("🪞 <b>Ваше зеркало: @{username}</b>\n"
 
 
 def offer_available() -> bool:
-    """Можно ли сейчас показывать людям «Создать зеркало» (разрешено владельцем, бот оплачен, хаб умеет)."""
+    """Показывать ли кнопку «Создать зеркало»: всегда, пока владелец не выключил зеркала от людей.
+    Если создать сейчас нельзя (бот не оплачен, режим у хаб-бота не включён), экран объяснит почему."""
+    return people_mirrors_on()
+
+
+def ready_to_create() -> bool:
     p = _platform()
     return people_mirrors_on() and bool(p.get("paid")) and bool(p.get("quick")) and bool(p.get("hub"))
 
@@ -142,9 +147,14 @@ def offer(user_id: int) -> dict:
     if not people_mirrors_on():
         return {"text": ui_text("mirror_off", "Владелец бота выключил создание зеркал."), "url": None}
     if not p.get("paid"):
-        return {"text": "Зеркала появятся, когда владелец оплатит бота.", "url": None}
+        return {"text": "🪞 Зеркала скоро появятся: владелец бота их ещё не включил.", "url": None,
+                "reason": "Бот не оплачен (пробный период или подписка закончилась). Зеркала работают только у "
+                          "оплаченного бота."}
     if not p.get("quick") or not p.get("hub"):
-        return {"text": "Создание зеркал сейчас недоступно, попробуйте позже.", "url": None}
+        return {"text": "🪞 Создание зеркал временно недоступно, загляните чуть позже.", "url": None,
+                "reason": f"У хаб-бота платформы @{p.get('hub') or '?'} не включён режим управления ботами в "
+                          "@BotFather. Включает администрация платформы: @BotFather → Open → хаб-бот → Settings → "
+                          "Bot Management."}
     have = (p.get("user_mirrors") or {}).get(str(user_id))
     if have:
         return {"text": ui_text("mirror_have", MIRROR_HAVE).replace("{username}", have),

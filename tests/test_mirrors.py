@@ -324,8 +324,9 @@ class PeopleMirrors(unittest.IsolatedAsyncioTestCase):
         self.assertIn("222", out.getvalue())
 
     async def main_commands(self):
-        await self.bots[0].set_my_commands([BotCommand(command="start", description="s")])
-        self.assertEqual([c.command for c in self.world.commands[111]], ["start", "mirror"])
+        await self.bots[0].set_my_commands([BotCommand(command="start", description="s"),
+                                            BotCommand(command="admin", description="a")])
+        self.assertEqual([c.command for c in self.world.commands[111]], ["start", "admin", "mirror"])
 
     async def test_mirror_command_flow(self):
         import contextlib

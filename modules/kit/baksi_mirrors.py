@@ -64,6 +64,10 @@ FILES = 5000              # file_id одного бота -> file_id друго�
 LINK_REFRESH = 3600       # как часто обновлять в базе «когда человек был в этом боте»
 WATCH_EVERY = 5           # как часто смотреть, не добавила ли платформа зеркало
 MIRROR_COMMAND = BotCommand(command="mirror", description="🪞 Своё зеркало бота")
+START_COMMAND = BotCommand(command="start", description="Главное меню")
+# Команды владельца и операторов: в меню зеркал их нет (зеркало создаёт любой человек, ему они ни к чему).
+# Сами команды работают как и раньше - у кого есть права.
+OWNER_COMMANDS = {"admin", "ban", "unban", "bind", "captcha", "settings", "stats", "logs"}
 
 
 def hub() -> "Hub | None":
@@ -317,6 +321,26 @@ class Hub:
         live = self.alive()
         for b in live[1:]:
             self._start_polling(b)
+        if len(live) > 1:  # у уже созданных зеркал убрать из меню команды владельца
+            self.tasks.append(asyncio.create_task(self.mirror_commands(live[1:])))
+
+    async def mirror_commands(self, bots: list[MBot]) -> None:
+        """Меню команд зеркала: пользовательские команды основного (обычно /start) и /mirror, без /admin и прочих
+        команд владельца."""
+        try:
+            cmds = await Bot.__call__(self.bots[0], M.GetMyCommands())
+        except Exception:  # noqa: BLE001
+            cmds = []
+        cmds = [c for c in cmds if c.command not in OWNER_COMMANDS and c.command != "mirror"]
+        if not any(c.command == "start" for c in cmds):
+            cmds.insert(0, START_COMMAND)
+        method = _with_mirror_command(M.SetMyCommands(commands=cmds))
+        for b in bots:
+            try:
+                await Bot.__call__(b, method)
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.05)
 
     def _start_polling(self, b: MBot) -> None:
         if self.dp is None or b.id in self.polling:
@@ -805,12 +829,7 @@ class Hub:
         self.by_id[b.id] = b
         if self.db is None:
             return b
-        try:  # то же меню команд, что у основного
-            cmds = await Bot.__call__(main, M.GetMyCommands())
-            if cmds:
-                await Bot.__call__(b, _with_mirror_command(M.SetMyCommands(commands=cmds)))
-        except Exception:  # noqa: BLE001
-            pass
+        await self.mirror_commands([b])
         self._start_polling(b)
         log.info("Зеркало %s подключено на ходу", b.id)
         return b

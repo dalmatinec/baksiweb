@@ -35,6 +35,7 @@ STATUS_TEXT = {
     "queued": "В очереди",
     "unavailable": "Недоступен",
     "deleted": "Удалён",
+    "purged": "Удалён",
 }
 
 

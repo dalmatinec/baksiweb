@@ -100,19 +100,23 @@ async def cleanup_loop(app: App) -> None:
             await app.db.run("DELETE FROM audit WHERE created_at < ?", ts - 180 * 86400)
             await app.instances.cleanup_mirrors()  # нерабочие и неиспользуемые 15 дней зеркала
             cutoff = ts - app.cfg.purge_after_days * 86400
+            # status = 'purged' - данные уже удалены: второй раз не трогаем (раньше архив каждый час
+            # перезаписывался архивом уже пустой папки)
             rows = await app.db.all(
-                "SELECT id FROM instances WHERE (deleted_at IS NOT NULL AND deleted_at < ?) "
-                "OR (deleted_at IS NULL AND expired_at IS NOT NULL AND expired_at < ?)", ts - 86400 * 3, cutoff)
+                "SELECT id FROM instances WHERE status != 'purged' AND ((deleted_at IS NOT NULL AND deleted_at < ?) "
+                "OR (deleted_at IS NULL AND expired_at IS NOT NULL AND expired_at < ?))", ts - 86400 * 3, cutoff)
             for row in rows:
                 proc = app.sup.procs.get(row["id"])
                 if proc and proc.running:
                     continue
                 purged = app.cfg.backups_dir / "purged"
                 purged.mkdir(parents=True, exist_ok=True)
-                (purged / f"instance-{row['id']}.zip").write_bytes(await app.backups.instance(row["id"]))
+                archive = purged / f"instance-{row['id']}.zip"
+                if not archive.exists():  # первый архив - с данными, его не затираем
+                    archive.write_bytes(await app.backups.instance(row["id"]))
                 app.backups.purge_instance_data(row["id"])
                 await app.db.run("UPDATE instances SET deleted_at = COALESCE(deleted_at, ?), token_enc = NULL, "
-                                 "bot_id = NULL, status = 'deleted' WHERE id = ?", ts, row["id"])
+                                 "bot_id = NULL, status = 'purged' WHERE id = ?", ts, row["id"])
                 log.info("Данные копии %s удалены (архив в backups/purged)", row["id"])
             for old in (app.cfg.backups_dir / "purged").glob("*.zip") if (app.cfg.backups_dir / "purged").exists() else []:
                 if old.stat().st_mtime < time.time() - 30 * 86400:

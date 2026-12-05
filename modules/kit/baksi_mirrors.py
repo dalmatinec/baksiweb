@@ -1033,11 +1033,15 @@ class _Middleware(BaseMiddleware):
 
     async def __call__(self, handler, event: Update, data: dict) -> Any:
         h = self.h
-        if len(h.bots) < 2 and h.db is None:
+        if len(h.bots) < 2 and h.db is None and not _platform():
             return await handler(event, data)
         bot = data.get("bot")
         chat = data.get("event_chat")
         user = data.get("event_from_user")
+        obj = event.event  # для разбора «бот не отвечает»: что пришло, откуда и в какой бот
+        log.info("← %s | чат %s %s | от %s | бот %s | %s", event.event_type, getattr(chat, "type", "-"),
+                 getattr(chat, "id", "-"), getattr(user, "id", None), getattr(bot, "id", None),
+                 (getattr(obj, "text", None) or getattr(obj, "data", None) or "")[:30])
         if bot is not None and user is not None and not user.is_bot:
             h.used.add(bot.id)
         if chat is not None and chat.type == "private" and user is not None and bot is not None:

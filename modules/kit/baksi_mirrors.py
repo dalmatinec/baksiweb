@@ -318,16 +318,20 @@ class Hub:
     async def check_tokens(self) -> None:
         if len(self.bots) < 2:
             return
-        for i, b in enumerate(self.bots):
-            try:
-                me = await Bot.__call__(b, M.GetMe())
-                b.mirror_username = (me.username or "").lower()
-                if i:  # у зеркала мог остаться вебхук от прежнего хозяина: тогда поллинг не получит ничего
-                    await Bot.__call__(b, M.DeleteWebhook(drop_pending_updates=False))
-            except TelegramUnauthorizedError:
-                self.mark_bad(b)
-            except Exception:  # noqa: BLE001 - сеть: не повод считать бота мёртвым
-                pass
+        sem = asyncio.Semaphore(10)  # зеркал бывают десятки: проверяем параллельно, иначе запуск тянется минутами
+
+        async def check(i: int, b: MBot) -> None:
+            async with sem:
+                try:
+                    me = await Bot.__call__(b, M.GetMe(), 15)
+                    b.mirror_username = (me.username or "").lower()
+                    if i:  # у зеркала мог остаться вебхук от прежнего хозяина: тогда поллинг не получит ничего
+                        await Bot.__call__(b, M.DeleteWebhook(drop_pending_updates=False), 15)
+                except TelegramUnauthorizedError:
+                    self.mark_bad(b)
+                except Exception:  # noqa: BLE001 - сеть: не повод считать бота мёртвым
+                    pass
+        await asyncio.gather(*(check(i, b) for i, b in enumerate(self.bots)))
 
     def polling_bots(self) -> list[MBot]:
         """Кого опрашивает сам модуль (dp.start_polling): только основной. Зеркала опрашивает kit своими задачами

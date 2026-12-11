@@ -322,7 +322,9 @@ class Supervisor:
         payload = {
             "instance_id": inst["id"],
             "product": inst["product"],
-            "owner_ids": sorted({inst["user_id"], *[int(x) for x in settings.get("admins", []) if str(x).isdigit()]}),
+            # владелец копии, его админы и владельцы платформы (чтобы помогать с настройкой любого бота)
+            "owner_ids": sorted({inst["user_id"], *[int(x) for x in settings.get("admins", []) if str(x).isdigit()],
+                                 *self.cfg.owner_ids}),
             "owner_id": inst["user_id"],
             "bind_code": inst["bind_code"],
             "needs_bind": bool(module and module.needs_bind),

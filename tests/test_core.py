@@ -194,7 +194,7 @@ class SupervisorTests(Base):
             self.assertTrue(await self._wait(lambda: self.db.value(
                 "SELECT status = 'waiting_bind' FROM instances WHERE id = ?", iid)))
             platform = json.loads((self.cfg.instances_dir / str(iid) / "platform.json").read_text())
-            self.assertEqual(platform["owner_ids"], [10])
+            self.assertEqual(platform["owner_ids"], [1, 10])  # владелец копии и владелец платформы
             self.assertTrue(any("hello from" in line for line in sup.logs(iid)))
             await self.db.run("UPDATE instances SET paused = 1 WHERE id = ?", iid)
             sup.poke()

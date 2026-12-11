@@ -25,8 +25,18 @@ async def run_jobs(app: App, guard: GuardMiddleware) -> None:
     ticks = 0
     try:  # сразу после запуска: чаты, привязанные к кнопкам, и все известные - на месте ли бот и права
         from .handlers.chats import discover
-        for chat_id in {i.chat_id for i in app.store.items.values() if i.chat_id}:
-            await discover(app, chat_id)
+        # все чаты, которые бот когда-либо знал: кнопки, выданные ссылки, вступления, спонсоры. Так после смены
+        # токена (прежнего бота снесли) каналы, где новый бот уже админ, подключаются сами, без всяких действий
+        known = set()
+        for sql in ("SELECT chat_id FROM items WHERE chat_id IS NOT NULL", "SELECT DISTINCT chat_id FROM invite_links",
+                    "SELECT DISTINCT chat_id FROM joins", "SELECT DISTINCT chat_id FROM sponsors"):
+            try:
+                known |= {r[0] for r in await app.db.fetchall(sql)}
+            except Exception:  # noqa: BLE001 - старая база без какой-то таблицы
+                pass
+        for chat_id in known:
+            if chat_id and chat_id < 0:
+                await discover(app, chat_id)
         await app.links.check_chats()
     except asyncio.CancelledError:
         raise

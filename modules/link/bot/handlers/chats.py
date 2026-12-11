@@ -12,6 +12,63 @@ from ..ui import button, markup
 
 router = Router(name="chats")
 
+DISCOVER_AGAIN = 600  # неизвестный чат, где бот не админ, перепроверяем не чаще раза в 10 минут
+_checked: dict[int, float] = {}
+
+
+async def discover(app: App, chat_id: int, chat=None) -> None:
+    """Бот уже стоит в чате, но Линк про него не знает (добавили, пока бот не работал, или это чат прежнего
+    основного бота). Любое событие из такого чата - повод спросить у Telegram, админ ли там бот, и подключить."""
+    import time
+    if chat_id in app.store.chats:
+        return
+    t = time.monotonic()
+    if t - _checked.get(chat_id, -DISCOVER_AGAIN) < DISCOVER_AGAIN:
+        return
+    _checked[chat_id] = t
+    try:
+        if chat is None:  # при запуске: знаем только id (чат привязан к кнопке)
+            chat = await app.bot.get_chat(chat_id)
+        me = await app.bot.get_chat_member(chat_id, app.bot.id)
+    except TelegramAPIError:
+        return
+    if not _in_chat(me):
+        return
+    can_invite = isinstance(me, ChatMemberAdministrator) and bool(me.can_invite_users)
+    title = chat.title or str(chat_id)
+    await app.db.execute(
+        "INSERT INTO chats(id, title, type, username, can_invite, is_present, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET title = excluded.title, type = excluded.type, username = excluded.username, "
+        "can_invite = excluded.can_invite, is_present = excluded.is_present, updated_at = excluded.updated_at",
+        (chat_id, title, chat.type, chat.username, int(can_invite), 1, now()),
+    )
+    await app.reload()
+    if can_invite:
+        await app.links.chat_restored(chat_id)
+    await app.notify_admins(f"🔌 Нашёл чат {escape(title)}: бот там уже стоит"
+                            + (" с правом приглашать, ссылки работают." if can_invite
+                               else ", но без права «Пригласительные ссылки». Выдай его в админах чата."),
+                            perm="links")
+
+
+class ChatDiscovery:
+    """Middleware: любое событие из группы или канала, которых нет в списке, - проверить и подключить."""
+
+    def __init__(self, app: App) -> None:
+        self.app = app
+
+    async def __call__(self, handler, event, data):
+        chat = data.get("event_chat")
+        if chat is not None and chat.type in GROUPS and chat.id not in self.app.store.chats:
+            import asyncio
+            asyncio.create_task(discover(self.app, chat.id, chat))
+        return await handler(event, data)
+
+
+@router.channel_post()
+async def channel_post(message: Message) -> None:
+    """Посты каналов нужны только чтобы узнать о канале, где бот уже админ (см. ChatDiscovery)."""
+
 GROUPS = {"group", "supergroup", "channel"}
 GONE = {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED}
 

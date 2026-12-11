@@ -59,6 +59,8 @@ async def setup(config: Config, bot: Bot) -> tuple[App, Dispatcher, GuardMiddlew
     guard = GuardMiddleware(app)
     dp.message.outer_middleware(guard)
     dp.callback_query.outer_middleware(guard)
+    from .handlers.chats import ChatDiscovery
+    dp.update.outer_middleware(ChatDiscovery(app))  # чаты, где бот уже стоит, но Линк о них не знает
     dp.include_router(chats_router)
     dp.include_router(admin_router)  # раньше пользовательского: ввод админа важнее чистки чата
     dp.include_router(user_router)

@@ -732,3 +732,23 @@ class Performance(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Discovery(unittest.IsolatedAsyncioTestCase):
+    """Бот уже стоит в чате, но Линк о нём не знает (добавили, пока бот не работал): подключить по первому событию."""
+
+    async def test_unknown_chat_found_by_any_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = await Harness(Path(tmp)).start()
+            try:
+                await h.feed(message={"message_id": 1, "date": 0, "chat": {"id": -5001, "type": "supergroup",
+                                                                             "title": "Группа"},
+                                      "from": h.user(USER), "text": "привет"})
+                for _ in range(20):
+                    await asyncio.sleep(0.05)
+                    if -5001 in h.app.store.chats:
+                        break
+                chat = h.app.store.chats[-5001]
+                self.assertTrue(chat.can_invite and chat.is_present)
+            finally:
+                await h.stop()

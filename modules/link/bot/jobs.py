@@ -23,6 +23,15 @@ SEND_LIMIT = 49 * 1024 * 1024  # бот может отправить файл �
 
 async def run_jobs(app: App, guard: GuardMiddleware) -> None:
     ticks = 0
+    try:  # сразу после запуска: чаты, привязанные к кнопкам, и все известные - на месте ли бот и права
+        from .handlers.chats import discover
+        for chat_id in {i.chat_id for i in app.store.items.values() if i.chat_id}:
+            await discover(app, chat_id)
+        await app.links.check_chats()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("Проверка чатов при запуске")
     while True:
         await asyncio.sleep(TICK)
         ticks += TICK

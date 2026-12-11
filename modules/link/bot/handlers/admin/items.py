@@ -475,12 +475,35 @@ async def view_chats(ctx: Ctx) -> ViewResult:
         used = [i.label for i in store.items.values() if i.chat_id == c.id]
         lines.append(f"{'📢' if c.type == 'channel' else '👥'} <b>{escape(c.title)}</b>: {state}"
                      + (f"\n   кнопки: {escape(', '.join(used))}" if used else ""))
-    rows: Rows = [[b("🔄 Проверить сейчас", "x:chcheck")], back_btn("a:items")]
+    rows: Rows = [[b("➕ Добавить канал или чат", "x:chadd", style="success")],
+                  [b("🔄 Проверить сейчас", "x:chcheck")], back_btn("a:items")]
     html = ("🔌 <b>Чаты бота</b>\n\n" + ("\n".join(lines) or "Бот пока ни в одном чате.")
-            + "\n\nНовые чаты появляются сами, когда бота добавляют админом. Бот проверяет чаты каждые 15 минут: "
+            + "\n\n«➕ Добавить» - выбираешь канал или чат в окне Telegram, и бот сам становится там админом с "
+            "правом приглашать. Если бота добавили вручную, чат тоже появляется сам. Бот проверяет чаты каждые 15 минут: "
             "удалённые и замороженные сами пропадают из списка. Если к мёртвому чату привязана кнопка, "
             "он остаётся здесь, пока не заменишь чат у кнопки.")
     return html, rows
+
+
+@action("chadd", "links")
+async def act_chats_add(ctx: Ctx):
+    """Выбор канала или чата в окне Telegram: бот добавляется туда админом с правом приглашать, одним нажатием."""
+    from aiogram.types import (ChatAdministratorRights, KeyboardButton, KeyboardButtonRequestChat,
+                               ReplyKeyboardMarkup)
+    rights = ChatAdministratorRights(
+        is_anonymous=False, can_manage_chat=True, can_delete_messages=False, can_manage_video_chats=False,
+        can_restrict_members=False, can_promote_members=False, can_change_info=False, can_invite_users=True,
+        can_post_stories=False, can_edit_stories=False, can_delete_stories=False, can_send_welcome_messages=False)
+    kb = ReplyKeyboardMarkup(keyboard=[
+        [KeyboardButton(text="📢 Выбрать канал", request_chat=KeyboardButtonRequestChat(
+            request_id=1, chat_is_channel=True, bot_administrator_rights=rights, request_title=True))],
+        [KeyboardButton(text="👥 Выбрать группу", request_chat=KeyboardButtonRequestChat(
+            request_id=2, chat_is_channel=False, bot_administrator_rights=rights, request_title=True))],
+    ], resize_keyboard=True, one_time_keyboard=True)
+    await ctx.app.bot.send_message(ctx.chat_id, "Нажми кнопку внизу и выбери канал или группу. Telegram сам сделает "
+                                                "бота админом с правом приглашать - ничего настраивать не нужно.",
+                                   reply_markup=kb)
+    return "a:chats"
 
 
 @action("chcheck", "links")

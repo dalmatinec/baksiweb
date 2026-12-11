@@ -30,6 +30,38 @@ async def _tell(app: App, user_id: int, html: str, cb: str | None = None, label:
         pass
 
 
+@router.message(F.chat_shared, F.chat.type == "private")
+async def chat_picked(message: Message, app: App) -> None:
+    """Админ выбрал канал или группу кнопкой «➕ Добавить»: Telegram уже сделал бота там админом. Регистрируем."""
+    from aiogram.types import ReplyKeyboardRemove
+    if app.perms(message.from_user.id) is None:
+        return
+    chat_id = message.chat_shared.chat_id
+    try:
+        chat = await app.bot.get_chat(chat_id)
+        me = await app.bot.get_chat_member(chat_id, app.bot.id)
+    except TelegramAPIError as e:
+        await message.answer(f"Не получилось проверить чат: {escape(e.message)}", reply_markup=ReplyKeyboardRemove())
+        return
+    present = _in_chat(me)
+    can_invite = isinstance(me, ChatMemberAdministrator) and bool(me.can_invite_users)
+    title = chat.title or message.chat_shared.title or str(chat_id)
+    await app.db.execute(
+        "INSERT INTO chats(id, title, type, username, can_invite, is_present, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET title = excluded.title, type = excluded.type, username = excluded.username, "
+        "can_invite = excluded.can_invite, is_present = excluded.is_present, updated_at = excluded.updated_at",
+        (chat_id, title, chat.type, chat.username, int(can_invite), int(present), now()),
+    )
+    await app.reload()
+    if can_invite:
+        await app.links.chat_restored(chat_id)
+        text = (f"✅ {escape(title)} подключён, бот там админ с правом приглашать.\n"
+                "Привязать к кнопке: /admin → 🔗 Кнопки → кнопка → 🔄 Чат → 📋 Выбрать из подключённых.")
+    else:
+        text = f"⚠️ {escape(title)}: бот там есть, но без права «Пригласительные ссылки». Выдай его в админах чата."
+    await message.answer(text, reply_markup=ReplyKeyboardRemove())
+
+
 @router.my_chat_member(F.chat.type == "private")
 async def private_status(event: ChatMemberUpdated, app: App) -> None:
     await app.mark_blocked(event.chat.id, event.new_chat_member.status == ChatMemberStatus.KICKED)

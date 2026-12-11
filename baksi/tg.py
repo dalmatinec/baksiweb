@@ -27,7 +27,11 @@ class NetworkError(Exception):
 
 
 def make_session(proxy: str = "") -> AiohttpSession:
-    return AiohttpSession(proxy=proxy) if proxy else AiohttpSession()
+    import socket
+    session = AiohttpSession(proxy=proxy) if proxy else AiohttpSession()
+    # только IPv4 и долгий кэш адреса: без рабочего IPv6 первый запрос после тишины ждал секунды
+    session._connector_init.update(family=socket.AF_INET, ttl_dns_cache=6 * 3600)
+    return session
 
 
 async def check_token(token: str, proxy: str = "") -> BotInfo:

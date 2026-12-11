@@ -257,9 +257,14 @@ def kb(rows: list[list[Any]]):
 
 def session():
     """Сессия aiogram с прокси из окружения, если он задан."""
+    import socket
     from aiogram.client.session.aiohttp import AiohttpSession
     proxy = os.environ.get("PROXY_URL", "").strip()
-    return AiohttpSession(proxy=proxy) if proxy else AiohttpSession()
+    session = AiohttpSession(proxy=proxy) if proxy else AiohttpSession()
+    # Только IPv4 и адрес Telegram в памяти на 6 часов: на серверах без рабочего IPv6 запрос адреса IPv6 (AAAA)
+    # мог висеть секунды - первое сообщение после долгой тишины уходило с задержкой 10-20 секунд
+    session._connector_init.update(family=socket.AF_INET, ttl_dns_cache=6 * 3600)
+    return session
 
 
 def setup_logging() -> None:
